@@ -152,7 +152,7 @@ export default {
   <details ref="panel" class="organize-panel rounded px-3 py-2 mb-3" @toggle="onToggle">
     <summary class="font-weight-bold">旧媒体分类整理</summary>
     <p class="small text-muted my-2">
-      按当前分类规则整理第一个转存账号的任务目录。未关联任务的媒体可用文件整理中的「移动」。
+      按当前分类规则整理第一个转存账号的任务目录。任务已删除时，可在文件列表中选择剧集或季目录进行分类整理。
     </p>
     <p v-if="classificationEnabled === false" class="alert alert-info small py-2 mb-2" role="status">
       自动分类已关闭。若有待核验的移动，可重新预览并按提示处理。

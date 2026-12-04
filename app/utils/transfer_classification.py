@@ -53,11 +53,12 @@ def _valid_segment(value):
     )
 
 
-def _path_parts(value):
+def _path_parts(value, *, literal=False):
     """Return literal cloud directory segments, or None for an unusable path."""
     if not isinstance(value, str) or "\\" in value or _has_control(value):
         return None
-    value = value.strip()
+    if not literal:
+        value = value.strip()
     if value == "/":
         return ()
     parts = tuple(value.removeprefix("/").removesuffix("/").split("/"))
@@ -217,13 +218,14 @@ def normalize_task_classification(value, savepath, *, strict=False):
         return {"mode": "fixed", "root": ""}
 
 
-def _template_root(template):
+def _template_root(template, *, allow_cloud_root=False):
     parts = _path_parts(template)
+    allow_empty_prefix = allow_cloud_root and isinstance(template, str) and template.strip().startswith("/")
     if not parts:
-        return None
+        return parts if allow_empty_prefix else None
     for index, part in enumerate(parts):
         if _TITLE_PLACEHOLDER.search(part):
-            return parts[:index] or None
+            return parts[:index] if index or allow_empty_prefix else None
         if _OTHER_PLACEHOLDER.search(part):
             return None
     return parts
@@ -373,6 +375,23 @@ def _matches(rule, media_type, metadata):
     return all(groups) if rule["match_mode"] == "and" else any(groups)
 
 
+def _enabled_rules(settings, media_type=""):
+    return sorted(
+        (rule for rule in settings["rules"] if rule["enabled"]
+         and (not media_type or rule["media_type"] in ("all", media_type))),
+        key=lambda rule: rule["priority"],
+    )
+
+
+def _match_tmdb_rule(service, rules, media_type, tmdb_id):
+    details = getattr(service, _SEARCH_KEYS[media_type][1])(tmdb_id)
+    if not isinstance(details, Mapping) or not details or ("id" in details and _positive_id(details["id"]) != tmdb_id):
+        return None, "tmdb_unavailable"
+    metadata = _metadata(details, media_type)
+    rule = next((rule for rule in rules if _matches(rule, media_type, metadata)), None)
+    return rule, "matched" if rule else "no_match"
+
+
 def resolve_transfer_destination(task, task_settings, tmdb_service, *, classification=None):
     """Return the effective path, rule metadata, reason code and normalized root."""
     task = _mapping(task)
@@ -397,7 +416,7 @@ def resolve_transfer_destination(task, task_settings, tmdb_service, *, classific
     except ValueError as error:
         logger.warning("忽略无效的任务分类设置：%s", error)
         return finish("no_root")
-    rules = sorted((rule for rule in settings["rules"] if rule["enabled"]), key=lambda rule: rule["priority"])
+    rules = _enabled_rules(settings)
     if not rules:
         return finish("no_match")
 
@@ -447,20 +466,15 @@ def resolve_transfer_destination(task, task_settings, tmdb_service, *, classific
         if not any(rule["media_type"] in ("all", media_type) for rule in rules):
             return finish("no_match")
 
-        details = getattr(tmdb_service, _SEARCH_KEYS[media_type][1])(tmdb_id)
-        if not isinstance(details, Mapping) or not details or ("id" in details and _positive_id(details["id"]) != tmdb_id):
-            return finish("tmdb_unavailable")
+        rule, reason = _match_tmdb_rule(tmdb_service, rules, media_type, tmdb_id)
     except Exception as error:
         logger.warning("自动转存分类查询 TMDB 失败（%s）", type(error).__name__)
         return finish("tmdb_unavailable")
 
-    metadata = _metadata(details, media_type)
-    for rule in rules:
-        if _matches(rule, media_type, metadata):
-            suffix = path_parts[len(root_parts):]
-            name = rule["name"]
-            if not suffix or suffix[0] != name:
-                result["effective_save_path"] = _as_path(root_parts + (name,) + suffix)
-            result.update(rule_id=rule["id"], rule_name=name)
-            return finish("matched")
-    return finish("no_match")
+    if rule:
+        suffix = path_parts[len(root_parts):]
+        name = rule["name"]
+        if not suffix or suffix[0] != name:
+            result["effective_save_path"] = _as_path(root_parts + (name,) + suffix)
+        result.update(rule_id=rule["id"], rule_name=name)
+    return finish(reason)

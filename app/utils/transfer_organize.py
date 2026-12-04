@@ -3,6 +3,7 @@
 import logging
 import unicodedata
 from collections import Counter
+from collections.abc import Mapping
 
 from app.sdk.db import normalize_save_path
 from .transfer_classification import _path_parts, normalize_transfer_classification, resolve_transfer_destination
@@ -91,13 +92,33 @@ def _directory_fid(account, path):
                  if item.get("fid") and normalize_save_path(item.get("file_path")) == path), None)
 
 
-def _child_at(account, parent_fid, name):
-    items = account.ls_dir(parent_fid)
+class DirectoryNameConflict(ValueError):
+    """Multiple or incompatible cloud items use a directory name."""
+
+
+def _directory_listing(account, parent_fid, *, listings=None):
+    if listings is not None and parent_fid in listings:
+        items = listings[parent_fid]
+    else:
+        # Older account implementations and test doubles may only expose ls_dir(fid).
+        read_entries = getattr(type(account), "ls_dir_entries", None)
+        items = read_entries(account, parent_fid) if callable(read_entries) else account.ls_dir(parent_fid)
+        if listings is not None:
+            listings[parent_fid] = items
     if not isinstance(items, list):
+        if isinstance(items, Mapping) and items.get("status") in (401, 403):
+            raise PermissionError("夸克账号认证失败")
         raise RuntimeError("无法读取网盘目录")
-    matches = [item for item in items if _fold(str(item.get("file_name") or "")) == _fold(name)]
+    return items
+
+
+def _child_at(account, parent_fid, name, *, listings=None):
+    items = _directory_listing(account, parent_fid, listings=listings)
+    folded_name = _fold(name)
+    matches = [item for item in items if isinstance(item, Mapping)
+               and isinstance(item.get("file_name"), str) and _fold(item["file_name"]) == folded_name]
     if len(matches) > 1:
-        raise ValueError("网盘中有多个同名项目，请处理后再整理")
+        raise DirectoryNameConflict("网盘中有多个同名项目，请处理后再整理")
     return matches[0] if matches else None
 
 
@@ -113,10 +134,9 @@ def _fid_of(entry, path):
     return None
 
 
-def _inspect(account, plan):
+def _move_state(plan, old_entry, new_entry):
     source, target, fid = (plan[field] for field in ("source_path", "target_path", "source_fid"))
-    old_fid = _fid_of(_entry_at(account, source), source)
-    new_entry = _entry_at(account, target)
+    old_fid = _fid_of(old_entry, source)
     target_moved = _fid_of(new_entry, target) == fid
     if target_moved and old_fid != fid:
         return "moved"
@@ -125,6 +145,10 @@ def _inspect(account, plan):
     if new_entry:
         return "conflict"
     return "ready" if old_fid == fid else "missing"
+
+
+def _inspect(account, plan):
+    return _move_state(plan, _entry_at(account, plan["source_path"]), _entry_at(account, plan["target_path"]))
 
 
 def _shared_directory(key, source, target, tasks, destinations, moves):
@@ -205,6 +229,18 @@ def _target_parent(account, target):
     return fid
 
 
+def _request_directory_move(account, fid, parent_fid):
+    response = None
+    try:
+        response = account.move([fid], parent_fid)
+        cloud_task_id = (response.get("data") or {}).get("task_id") if response.get("code") == 0 else None
+        if cloud_task_id:
+            account.query_task(cloud_task_id, quiet=True, max_attempts=4)
+    except Exception as error:
+        logger.warning("夸克目录移动返回状态不明，等待核验目录（%s）", type(error).__name__)
+    return response
+
+
 def move_transfer_organize(db, account, plan):
     """Record the intent before contacting Quark, then switch paths after a FID check."""
     key = plan["task_name"], plan["task_save_path"]
@@ -228,14 +264,7 @@ def move_transfer_organize(db, account, plan):
     if any(reserved[field] != plan[field] for field in ("source_path", "target_path", "source_fid")):
         raise ValueError("移动记录已变更，请重新预览")
 
-    response = None
-    try:
-        response = account.move([fid], parent)
-        cloud_task_id = (response.get("data") or {}).get("task_id") if response.get("code") == 0 else None
-        if cloud_task_id:
-            account.query_task(cloud_task_id, quiet=True, max_attempts=4)
-    except Exception:
-        logger.warning("夸克目录移动返回状态不明，等待核验任务目录", exc_info=True)
+    response = _request_directory_move(account, fid, parent)
     state = _inspect(account, plan)
     if state == "moved":
         return finish()

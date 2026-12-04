@@ -1877,13 +1877,13 @@
                 <div class="d-flex align-items-center file-manager-rule-bar">
                   <filter-select class="file-manager-input" v-model="fileManager.selectedAccountIndex" label="夸克账号"
                                  @change="onAccountChange"
-                                 :options="accountsDetail.map((a, i) => ({ value: i, text: a.display_text }))"></filter-select>
+                                 :options="accountsDetail.map(a => ({ value: a.index, text: a.display_text }))"></filter-select>
                   <button type="button" class="btn btn-outline-plex batch-rename-btn" v-if="formData.plugins && formData.plugins.plex && formData.plugins.plex.url && formData.plugins.plex.token && formData.plugins.plex.quark_root_path && formData.button_display.refresh_plex !== 'disabled'" @click="refreshFileManagerPlexLibrary" title="刷新Plex媒体库"><img src="./static/images/Plex.svg" class="plex-icon"></button>
                   <button type="button" class="btn btn-outline-alist batch-rename-btn" v-if="formData.plugins && formData.plugins.alist && formData.plugins.alist.url && formData.plugins.alist.token && formData.plugins.alist.storage_id && formData.button_display.refresh_alist !== 'disabled'" @click="refreshFileManagerAlistDirectory" title="刷新AList目录"><img src="https://cdn.jsdelivr.net/gh/alist-org/logo@main/logo.svg" class="alist-icon"></button>
                   <button type="button" class="btn btn-outline-primary batch-rename-btn" @click="createNewFolder" title="新建文件夹">
                     <i class="bi bi-folder-plus"></i>
                   </button>
-                  <button type="button" class="btn btn-outline-primary batch-rename-btn" @click="refreshCurrentFolderCache" title="刷新当前目录缓存">
+                  <button type="button" class="btn btn-outline-primary batch-rename-btn" @click="refreshCurrentFolderCache()" title="刷新当前目录缓存">
                     <i class="bi bi-arrow-clockwise"></i>
                   </button>
                 </div>
@@ -1892,13 +1892,13 @@
                   <div class="d-flex align-items-center">
                     <filter-select class="file-manager-input" style="flex: 1; min-width: 0;" v-model="fileManager.selectedAccountIndex" label="夸克账号"
                                    @change="onAccountChange"
-                                   :options="accountsDetail.map((a, i) => ({ value: i, text: a.display_text }))"></filter-select>
+                                   :options="accountsDetail.map(a => ({ value: a.index, text: a.display_text }))"></filter-select>
                     <button type="button" class="btn btn-outline-plex batch-rename-btn" v-if="formData.plugins && formData.plugins.plex && formData.plugins.plex.url && formData.plugins.plex.token && formData.plugins.plex.quark_root_path && formData.button_display.refresh_plex !== 'disabled'" @click="refreshFileManagerPlexLibrary" title="刷新Plex媒体库"><img src="./static/images/Plex.svg" class="plex-icon"></button>
                     <button type="button" class="btn btn-outline-alist batch-rename-btn" v-if="formData.plugins && formData.plugins.alist && formData.plugins.alist.url && formData.plugins.alist.token && formData.plugins.alist.storage_id && formData.button_display.refresh_alist !== 'disabled'" @click="refreshFileManagerAlistDirectory" title="刷新AList目录"><img src="https://cdn.jsdelivr.net/gh/alist-org/logo@main/logo.svg" class="alist-icon"></button>
                     <button type="button" class="btn btn-outline-primary batch-rename-btn" @click="createNewFolder" title="新建文件夹">
                       <i class="bi bi-folder-plus"></i>
                     </button>
-                    <button type="button" class="btn btn-outline-primary batch-rename-btn" @click="refreshCurrentFolderCache" title="刷新当前目录缓存">
+                    <button type="button" class="btn btn-outline-primary batch-rename-btn" @click="refreshCurrentFolderCache()" title="刷新当前目录缓存">
                       <i class="bi bi-arrow-clockwise"></i>
                     </button>
                   </div>
@@ -1980,6 +1980,18 @@
                 </li>
               </ol>
             </nav>
+            </template>
+            <library-transfer-organize :active="activeTab === 'filemanager'"
+                                       :account-index="fileManager.selectedAccountIndex"
+                                       :account-name="fileManagerAccountName"
+                                       :selection="fileManagerLibrarySelection"
+                                       @changed="onLibraryDirectoryMoved"></library-transfer-organize>
+            <library-batch-organize :active="activeTab === 'filemanager'"
+                                    :account-index="fileManager.selectedAccountIndex"
+                                    :account-name="fileManagerAccountName"
+                                    :directory="fileManagerLibraryDirectory"
+                                    @changed="onLibraryDirectoriesMoved"></library-batch-organize>
+            <template v-if="activeTab === 'filemanager'">
 
             <!-- 文件表格 -->
             <div class="table-responsive" ref="fileManagerTableContainer">

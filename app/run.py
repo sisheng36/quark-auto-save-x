@@ -14,6 +14,7 @@ from flask import (
     stream_with_context,
 )
 from werkzeug.wsgi import FileWrapper
+from itsdangerous import BadData, SignatureExpired, URLSafeTimedSerializer
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -69,6 +70,10 @@ from sdk.douban_service import douban_service, DoubanService
 from utils.task_extractor import TaskExtractor
 from utils.transfer_classification import (
     normalize_task_classification, normalize_transfer_classification,
+)
+from app.utils.library_transfer_organize import (
+    check_library_organize, list_library_batch_candidates, move_library_organize,
+    preview_library_batch_organize, preview_library_organize,
 )
 from app.utils.transfer_operation_lock import TransferOperationBusy, transfer_operation_lock
 from app.utils.transfer_organize import (
@@ -6647,6 +6652,180 @@ def transfer_organize_move():
     if data["status"] == "moved":
         notify_calendar_changed("transfer_organize")
     return jsonify({"success": True, "data": data})
+
+
+def _library_account_cookie(config, index):
+    cookies = config.get("cookie")
+    if type(index) is not int or not isinstance(cookies, list) or not 0 <= index < len(cookies):
+        raise ValueError("请选择有效的夸克账号")
+    cookie = cookies[index]
+    if not isinstance(cookie, str) or not cookie.strip():
+        raise ValueError("此夸克账号尚未配置")
+    return cookie
+
+
+def _library_preview_serializer(config, cookie):
+    # Bind the preview to the configured credentials and the exact drive account.
+    webui = config.get("webui") or {}
+    private_key = json.dumps([webui.get("username"), webui.get("password"), cookie], ensure_ascii=False)
+    return URLSafeTimedSerializer(private_key, salt="qasx-library-organize-v1",
+                                  signer_kwargs={"digest_method": hashlib.sha256})
+
+
+def _library_tmdb_service(config):
+    api_key = str(config.get("tmdb_api_key") or "").strip()
+    return TMDBService(api_key=api_key) if api_key else None
+
+
+@app.route("/api/transfer_organize/library/preview", methods=["POST"])
+def transfer_organize_library_preview():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"}), 401
+    try:
+        params = request.get_json(silent=True)
+        if not isinstance(params, dict):
+            raise ValueError("请求格式无效")
+        config = Config.read_json(CONFIG_PATH)
+        index = params.get("account_index")
+        cookie = _library_account_cookie(config, index)
+        source, fid, root = params.get("source_path"), params.get("source_fid"), params.get("target_root", "")
+        if not isinstance(source, str) or not source.strip() or type(fid) not in (str, int) or not str(fid).strip():
+            raise ValueError("请选择一个剧集或季目录")
+        if not isinstance(root, str):
+            raise ValueError("请填写有效的分类根目录")
+        account = Quark(cookie, index)
+        service = _library_tmdb_service(config)
+        db = RecordDB()
+        try:
+            plan = preview_library_organize(config, db, account, service,
+                                            account_index=index, source_path=source,
+                                            source_fid=str(fid), target_root=root)
+        finally:
+            db.close()
+        if plan["can_move"]:
+            plan = {**plan, "token": f"{index}:{_library_preview_serializer(config, cookie).dumps(plan)}"}
+        return jsonify({"success": True, "data": plan})
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception:
+        logging.exception("预览已保存剧集分类失败")
+        return jsonify({"success": False, "message": "无法读取网盘目录或 TMDB 信息"}), 502
+
+
+def _transfer_organize_library_batch(*, preview):
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"}), 401
+    try:
+        params = request.get_json(silent=True)
+        if not isinstance(params, dict):
+            raise ValueError("请求格式无效")
+        config = Config.read_json(CONFIG_PATH)
+        index = params.get("account_index")
+        cookie = _library_account_cookie(config, index)
+        account = Quark(cookie, index)
+        selection = {"account_index": index, "source_path": params.get("source_path"),
+                     "source_fid": params.get("source_fid")}
+        if not preview:
+            data = list_library_batch_candidates(account, **selection)
+            return jsonify({"success": True, "data": data})
+
+        root = params.get("target_root", "")
+        if not isinstance(root, str):
+            raise ValueError("请填写有效的分类根目录")
+        service = _library_tmdb_service(config)
+        db = RecordDB()
+        try:
+            plans = preview_library_batch_organize(config, db, account, service, **selection,
+                                                   target_root=root, items=params.get("items"))
+        finally:
+            db.close()
+        serializer = _library_preview_serializer(config, cookie)
+        for plan in plans:
+            if plan["can_move"]:
+                plan["token"] = f"{index}:{serializer.dumps(plan)}"
+        return jsonify({"success": True, "data": {"items": plans}})
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception:
+        logging.exception("批量预览已保存剧集分类失败" if preview else "读取批量分类候选目录失败")
+        return jsonify({"success": False, "message": "无法读取网盘目录或 TMDB 信息"}), 502
+
+
+@app.route("/api/transfer_organize/library/batch/candidates", methods=["POST"])
+def transfer_organize_library_batch_candidates():
+    return _transfer_organize_library_batch(preview=False)
+
+
+@app.route("/api/transfer_organize/library/batch/preview", methods=["POST"])
+def transfer_organize_library_batch_preview():
+    return _transfer_organize_library_batch(preview=True)
+
+
+def _library_confirmed_plan(config, *, check):
+    params = request.get_json(silent=True)
+    token = params.get("token") if isinstance(params, dict) else None
+    if not isinstance(token, str) or len(token) > 16384:
+        raise ValueError("请先预览所选目录")
+    index_text, separator, payload = token.partition(":")
+    if not separator or not re.fullmatch(r"[0-9]{1,9}", index_text) or not payload:
+        raise ValueError("预览已失效，请重新预览")
+    index = int(index_text)
+    cookie = _library_account_cookie(config, index)
+    try:
+        plan = _library_preview_serializer(config, cookie).loads(payload, max_age=86400 if check else 1800)
+    except SignatureExpired as exc:
+        raise ValueError("核验已过期，请在文件列表查看目录位置" if check else "预览已过期，请重新预览") from exc
+    except BadData as exc:
+        raise ValueError("预览已失效，请重新预览") from exc
+    if plan.get("account_index") != index or plan.get("status") != "ready" or plan.get("can_move") is not True:
+        raise ValueError("预览已失效，请重新预览")
+    return Quark(cookie, index), plan
+
+
+def _library_move_request(*, check):
+    config = Config.read_json(CONFIG_PATH)
+    account, plan = _library_confirmed_plan(config, check=check)
+    if check:
+        data = check_library_organize(account, plan)
+    else:
+        db = RecordDB()
+        try:
+            data = move_library_organize(config, db, account, plan)
+        finally:
+            db.close()
+    if data["status"] == "moved":
+        prefix = f"{plan['account_index']}_"
+        with cache_lock:
+            for key in [key for key in file_list_cache if key.startswith(prefix)]:
+                del file_list_cache[key]
+    return data
+
+
+def _transfer_organize_library_action(*, check):
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"}), 401
+    try:
+        if check:
+            data = _library_move_request(check=True)
+        else:
+            with transfer_operation_lock(CONFIG_PATH, exclusive=True):
+                data = _library_move_request(check=False)
+        return jsonify({"success": True, "data": data})
+    except (ValueError, TransferOperationBusy) as exc:
+        return jsonify({"success": False, "message": str(exc)}), 409
+    except Exception:
+        logging.exception("无法确认已保存剧集的移动结果")
+        return jsonify({"success": False, "message": "暂时无法确认目录位置，请稍后核验"}), 502
+
+
+@app.route("/api/transfer_organize/library/move", methods=["POST"])
+def transfer_organize_library_move():
+    return _transfer_organize_library_action(check=False)
+
+
+@app.route("/api/transfer_organize/library/check", methods=["POST"])
+def transfer_organize_library_check():
+    return _transfer_organize_library_action(check=True)
 
 
 @app.route("/move_file", methods=["POST"])

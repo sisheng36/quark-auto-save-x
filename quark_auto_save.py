@@ -2813,7 +2813,7 @@ class Quark:
                 break
         return fids
 
-    def ls_dir(self, pdir_fid, **kwargs):
+    def ls_dir(self, pdir_fid, *, fetch_folder_sizes=True, **kwargs):
         file_list = []
         page = 1
         # 优化：增加每页大小，减少API调用次数
@@ -2837,8 +2837,11 @@ class Quark:
             retry_count = 0
             response = None
             while True:
+                http_status = None
                 try:
-                    response = self._send_request("GET", url, params=querystring).json()
+                    raw_response = self._send_request("GET", url, params=querystring)
+                    http_status = getattr(raw_response, "status_code", None)
+                    response = raw_response.json()
                 except Exception:
                     response = {"code": -1, "message": "request error"}
 
@@ -2852,6 +2855,9 @@ class Quark:
 
                 code = response.get("code") if isinstance(response, dict) else -1
                 status = response.get("status") if isinstance(response, dict) else None
+                auth_status = next((value for value in (http_status, code, status) if value in (401, 403)), None)
+                if auth_status is not None:
+                    return {"error": "夸克账号认证失败", "status": auth_status}
                 if code not in (0, None):
                     if retry_count < max_retries and (
                         code == -1 or "request error" in str(response.get("message", "")).lower()
@@ -2870,22 +2876,26 @@ class Quark:
 
             data = response.get("data") or {}
             metadata = response.get("metadata") or {}
+            total = metadata.get("_total") if isinstance(metadata, dict) else None
+            if not fetch_folder_sizes and (not isinstance(data, dict) or not isinstance(data.get("list"), list)):
+                return {"error": "无法读取网盘目录"}
             page_list = data.get("list") or []
 
-            if page_list:
-                file_list += page_list
-                page += 1
-            else:
+            if not page_list:
+                if not fetch_folder_sizes and isinstance(total, int) and len(file_list) < total:
+                    return {"error": "网盘目录分页不完整"}
                 break
-
-            total = metadata.get("_total") if isinstance(metadata, dict) else None
+            file_list += page_list
+            page += 1
             if isinstance(total, int) and len(file_list) >= total:
                 break
 
         # 修复文件夹大小显示问题：当include_items字段不存在时，通过额外API调用获取
-        file_list = self._fix_folder_sizes(file_list)
+        return self._fix_folder_sizes(file_list) if fetch_folder_sizes else file_list
 
-        return file_list
+    def ls_dir_entries(self, pdir_fid):
+        """Read all direct entries without looking inside each folder for counts."""
+        return self.ls_dir(pdir_fid, fetch_folder_sizes=False)
 
     def _fix_folder_sizes(self, file_list):
         """

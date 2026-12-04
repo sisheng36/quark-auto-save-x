@@ -602,8 +602,10 @@ export default {
           selectedAccountIndex: parseInt(localStorage.getItem('quarkAutoSave_selectedAccountIndex') || '0'),
           // 面包屑导航路径
           paths: [],
-          // 文件列表
+          // 文件列表及其加载上下文
           fileList: [],
+          listContext: null,
+          listRequestId: 0,
           // 总数
           total: 0,
           // 当前页码
@@ -1477,6 +1479,42 @@ export default {
           }
           return this.history.records;
         },
+        fileManagerAccountName() {
+          const index = this.fileManager.selectedAccountIndex;
+          const nickname = this.accountsDetail.find(account => account.index === index)?.nickname;
+          return nickname ? `账号 ${index + 1}（${nickname}）` : `账号 ${index + 1}`;
+        },
+        fileManagerLibrarySelection() {
+          const manager = this.fileManager;
+          const { listContext, selectedAccountIndex, selectedFiles, currentFolder, paths } = manager;
+          if (!listContext || !this.isCurrentFileManagerList(listContext) || selectedFiles.length !== 1 ||
+              !Number.isInteger(selectedAccountIndex) || selectedAccountIndex < 0) return null;
+          const selected = manager.fileList.find(file => file.fid === selectedFiles[0]);
+          if (!selected?.dir || selected._editing || !selected.file_name || !selected.fid) return null;
+          if (!['root', '0'].includes(String(currentFolder)) && String(paths.at(-1)?.fid) !== String(currentFolder)) return null;
+          return {
+            account_index: selectedAccountIndex,
+            source_path: '/' + [...paths.map(item => item.name), selected.file_name].join('/'),
+            source_fid: String(selected.fid)
+          };
+        },
+        fileManagerLibraryDirectory() {
+          const { listContext, selectedAccountIndex, currentFolder, paths } = this.fileManager;
+          if (!listContext || !Number.isInteger(selectedAccountIndex) || selectedAccountIndex < 0 ||
+              listContext.account_index !== selectedAccountIndex) return null;
+          // 分页和排序不改变批量整理的目录，账号和 FID 必须来自同一次列表上下文。
+          const sourceFid = currentFolder === 'root' ? '0' : String(currentFolder ?? '');
+          const listedFid = listContext.folder_id === 'root' ? '0' : String(listContext.folder_id ?? '');
+          if (!sourceFid || listedFid !== sourceFid) return null;
+          if (sourceFid === '0') return { account_index: selectedAccountIndex, source_path: '/', source_fid: '0' };
+          if (!Array.isArray(paths) || String(paths.at(-1)?.fid) !== sourceFid ||
+              paths.some(item => typeof item?.name !== 'string' || !item.name || item.name.includes('/'))) return null;
+          return {
+            account_index: selectedAccountIndex,
+            source_path: '/' + paths.map(item => item.name).join('/'),
+            source_fid: sourceFid
+          };
+        },
         // 当前选中项是否全部为可云解压的压缩包（用于多选/全选时控制按钮显示）
         fileManagerSelectionCanBatchExtract() {
           const selected = this.fileManager.selectedFiles;
@@ -1900,6 +1938,8 @@ export default {
           if (newValue === 'filemanager') {
             this.fetchAccountsDetail();
             this.loadFileListWithoutLoading(this.fileManager.currentFolder);
+          } else if (oldValue === 'filemanager') {
+            this.clearFileManagerSelection();
           }
           // 如果切换到影视发现页面，则加载榜单数据
           if (newValue === 'discovery') {
@@ -6220,10 +6260,11 @@ export default {
             .then(response => {
               if (response.data.success) {
                 this.accountsDetail = response.data.data;
-                // 验证当前选中的账号索引是否有效
-                if (this.fileManager.selectedAccountIndex >= this.accountsDetail.length) {
-                  this.fileManager.selectedAccountIndex = 0;
-                  localStorage.setItem('quarkAutoSave_selectedAccountIndex', '0');
+                // 纯签到账号可能被省略，使用后端返回的账号索引。
+                const currentIndex = this.fileManager.selectedAccountIndex;
+                if (this.accountsDetail.length && !this.accountsDetail.some(account => account.index === currentIndex)) {
+                  this.fileManager.selectedAccountIndex = this.accountsDetail[0].index;
+                  this.onAccountChange();
                 }
               }
             })
@@ -6242,8 +6283,17 @@ export default {
           // 获取新账号最后一次访问的目录
           const newAccountLastFolder = localStorage.getItem(`quarkAutoSave_fileManagerLastFolder_${this.fileManager.selectedAccountIndex}`) || 'root';
 
-          // 重置页码并切换到新账号的最后访问目录
-          this.fileManager.currentPage = 1;
+          // 切换账号时清除旧列表，避免新列表加载前选中旧账号的目录。
+          Object.assign(this.fileManager, {
+            currentPage: 1,
+            gotoPage: 1,
+            hasLoaded: false,
+            listContext: null,
+            fileList: [],
+            paths: [],
+            total: 0,
+            totalPages: 1
+          });
           this.loadFileListWithFallback(newAccountLastFolder);
 
           // 如果移动文件模态框正在显示，需要重新加载目录
@@ -6257,53 +6307,60 @@ export default {
           }
         },
 
+        onLibraryDirectoryMoved(source) {
+          return this.onLibraryDirectoriesMoved({ account_index: source.account_index, source_fids: [source.source_fid] });
+        },
+        onLibraryDirectoriesMoved({ account_index, source_fids }) {
+          const manager = this.fileManager;
+          if (account_index !== manager.selectedAccountIndex) return;
+          const movedFids = new Set(source_fids.map(String));
+          const validSelections = manager.selectedFiles.filter(fid => !movedFids.has(String(fid)));
+          if (validSelections.length !== manager.selectedFiles.length) {
+            if (validSelections.length === 0) {
+              this.clearFileManagerSelection();
+            } else {
+              manager.selectedFiles = validSelections;
+              for (const fid of movedFids) delete manager.selectedFilesInfo[fid];
+              manager.lastSelectedFileIndex = -1;
+            }
+          }
+          manager.listContext = null;
+          return this.refreshCurrentFolderCache();
+        },
+
         refreshCurrentFolderCache(retryCount = 0) {
-          // 刷新当前目录的缓存，强制重新请求最新的文件列表
-          // 调用后端接口，添加强制刷新参数
-          const params = {
-            folder_id: this.fileManager.currentFolder || 'root',
-            sort_by: this.fileManager.sortBy,
-            order: this.fileManager.sortOrder,
-            page_size: this.fileManager.pageSize,
-            page: this.fileManager.currentPage,
-            account_index: this.fileManager.selectedAccountIndex,
-            force_refresh: true,  // 强制刷新参数
-            timestamp: Date.now() // 添加时间戳避免缓存
+          const params = this.buildFileManagerApiParams({ force_refresh: true, timestamp: Date.now() });
+          const requestId = ++this.fileManager.listRequestId;
+          const isCurrent = () => requestId === this.fileManager.listRequestId && this.isCurrentFileManagerList(params);
+          const retry = message => {
+            if (!isCurrent()) return;
+            if (retryCount < 2) {
+              setTimeout(() => {
+                if (isCurrent()) this.refreshCurrentFolderCache(retryCount + 1);
+              }, 1000);
+            } else {
+              this.showToast(message);
+            }
           };
 
-          axios.get('/file_list', { params })
-            .then(response => {
-              if (response.data.success) {
-                this.fileManager.fileList = response.data.data.list;
-                this.fileManager.total = response.data.data.total;
-                this.fileManager.totalPages = Math.ceil(response.data.data.total / this.fileManager.pageSize);
-                this.fileManager.paths = response.data.data.paths || [];
-                this.fileManager.gotoPage = this.fileManager.currentPage;
-                // 移除成功通知
-
-                // 检测当前的命名模式
-                this.detectFileManagerNamingMode();
-              } else {
-                // 如果刷新失败且重试次数少于2次，则重试
-                if (retryCount < 2) {
-                  setTimeout(() => {
-                    this.refreshCurrentFolderCache(retryCount + 1);
-                  }, 1000);
-                } else {
-                  this.showToast('刷新失败：' + response.data.message);
-                }
+          return axios.get('/file_list', { params })
+            .then(({ data }) => {
+              if (!isCurrent()) return;
+              if (!data.success) {
+                retry('刷新失败：' + data.message);
+                return;
               }
+              const lastPage = Math.max(1, Math.ceil(data.data.total / params.page_size));
+              if (params.page > lastPage) {
+                this.fileManager.currentPage = lastPage;
+                return this.refreshCurrentFolderCache();
+              }
+              this.applyFileManagerList(data.data, params);
+              this.detectFileManagerNamingMode();
             })
             .catch(error => {
               console.error('刷新缓存失败:', error);
-              // 如果网络错误且重试次数少于2次，则重试
-              if (retryCount < 2) {
-                setTimeout(() => {
-                  this.refreshCurrentFolderCache(retryCount + 1);
-                }, 1000);
-              } else {
-                this.showToast('刷新缓存失败，请稍后重试');
-              }
+              retry('刷新缓存失败，请稍后重试');
             });
         },
         // 获取指定文件夹的上级目录ID
@@ -6341,44 +6398,14 @@ export default {
         },
         // 刷新指定文件夹的缓存
         refreshFolderCache(folderId) {
-          // 刷新指定目录的缓存，强制重新请求最新的文件列表
-          // 调用后端接口，添加强制刷新参数
-          const params = {
-            folder_id: folderId || 'root',
-            sort_by: this.fileManager.sortBy,
-            order: this.fileManager.sortOrder,
-            page_size: this.fileManager.pageSize,
-            page: 1, // 使用第一页来刷新缓存
-            account_index: this.fileManager.selectedAccountIndex,
-            force_refresh: true  // 强制刷新参数
-          };
-
-          axios.get('/file_list', { params })
-            .then(response => {
-              // 如果刷新的是当前显示的文件夹，则更新显示
-              if (folderId === this.fileManager.currentFolder) {
-                if (response.data.success) {
-                  this.fileManager.fileList = response.data.data.list;
-                  this.fileManager.total = response.data.data.total;
-                  this.fileManager.totalPages = Math.ceil(response.data.data.total / this.fileManager.pageSize);
-                  this.fileManager.paths = response.data.data.paths || [];
-                  this.fileManager.gotoPage = this.fileManager.currentPage;
-
-                  // 检测当前的命名模式
-                  this.detectFileManagerNamingMode();
-                } else {
-                  this.showToast('刷新失败：' + response.data.message);
-                }
-              }
-              // 如果不是当前文件夹，只是刷新缓存，不更新显示
-            })
-            .catch(error => {
-              console.error('刷新文件夹缓存失败:', error);
-              // 只有在刷新当前文件夹时才显示错误提示
-              if (folderId === this.fileManager.currentFolder) {
-                this.showToast('刷新缓存失败，请稍后重试');
-              }
-            });
+          const requestedFolder = folderId || 'root';
+          if (requestedFolder === (this.fileManager.currentFolder || 'root')) {
+            return this.refreshCurrentFolderCache();
+          }
+          const params = this.buildFileManagerApiParams({ folder_id: requestedFolder, page: 1, force_refresh: true });
+          return axios.get('/file_list', { params }).catch(error => {
+            console.error('刷新文件夹缓存失败:', error);
+          });
         },
         // 新建文件夹
         createNewFolder() {
@@ -13200,6 +13227,20 @@ export default {
             ...overrides
           };
         },
+        isCurrentFileManagerList(params) {
+          const current = this.buildFileManagerApiParams();
+          return Object.keys(current).every(key => current[key] === params[key]);
+        },
+        applyFileManagerList(data, params) {
+          const manager = this.fileManager;
+          manager.fileList = data.list;
+          manager.total = data.total;
+          manager.totalPages = Math.ceil(data.total / params.page_size);
+          manager.paths = data.paths || [];
+          manager.gotoPage = params.page;
+          manager.listContext = params;
+          manager.hasLoaded = true;
+        },
         // 获取文件整理页面中项目的名称与类型（优先当前页，其次全选缓存）
         getFileManagerItemInfo(fid) {
           const fromList = this.fileManager.fileList.find(file => file.fid === fid);
@@ -14176,80 +14217,41 @@ export default {
           this.fileManager.currentPage = 1;
           this.loadFileListWithoutLoading(this.fileManager.currentFolder);
         },
-        // 添加一个不显示加载动画的文件列表加载方法
+        // 加载文件列表，不显示加载动画。
         loadFileListWithoutLoading(folderId) {
           this.fileManager.currentFolder = folderId || 'root';
-
           if (this.isFileManagerPageSizeAuto()) {
             this.fileManager.pageSize = this.calculateAutoPageSize('filemanager');
           }
-
-          const params = {
-            folder_id: folderId || 'root',
-            sort_by: this.fileManager.sortBy,
-            order: this.fileManager.sortOrder,
-            page_size: this.fileManager.pageSize,
-            page: this.fileManager.currentPage,
-            account_index: this.fileManager.selectedAccountIndex
-          };
-
-          axios.get('/file_list', { params })
-            .then(response => {
-              if (response.data.success) {
-                this.fileManager.fileList = response.data.data.list;
-                this.fileManager.total = response.data.data.total;
-                this.fileManager.totalPages = Math.ceil(response.data.data.total / this.fileManager.pageSize);
-                this.fileManager.paths = response.data.data.paths || [];
-                this.fileManager.gotoPage = this.fileManager.currentPage;
-              } else {
-                console.error('获取文件列表失败:', response.data.message);
-              }
-
-              // 检测当前的命名模式
-              this.detectFileManagerNamingMode();
-              this.fileManager.hasLoaded = true;
-              this.refineAutoPageSizeAfterRender('filemanager');
-            })
-            .catch(error => {
-              console.error('获取文件列表失败:', error);
-              this.fileManager.hasLoaded = true;
-            });
+          return this.loadCurrentFileManagerList();
         },
 
-        // 添加带fallback机制的文件列表加载方法，用于账号切换
+        // 账号切换时，如果之前的目录已不可用，则回到网盘根目录。
         loadFileListWithFallback(folderId) {
           this.fileManager.currentFolder = folderId || 'root';
+          return this.loadCurrentFileManagerList({ fallback: true });
+        },
 
-          const params = {
-            folder_id: folderId || 'root',
-            sort_by: this.fileManager.sortBy,
-            order: this.fileManager.sortOrder,
-            page_size: this.fileManager.pageSize,
-            page: this.fileManager.currentPage,
-            account_index: this.fileManager.selectedAccountIndex
-          };
-
-          axios.get('/file_list', { params })
-            .then(response => {
-              if (response.data.success) {
-                this.fileManager.fileList = response.data.data.list;
-                this.fileManager.total = response.data.data.total;
-                this.fileManager.totalPages = Math.ceil(response.data.data.total / this.fileManager.pageSize);
-                this.fileManager.paths = response.data.data.paths || [];
-                this.fileManager.gotoPage = this.fileManager.currentPage;
-
-                // 检测当前的命名模式
-                this.detectFileManagerNamingMode();
-              } else {
-                // 如果获取文件列表失败，可能是目录在新账号中不存在
-                console.warn('当前目录在新账号中不存在，自动切换到根目录:', response.data.message);
-                this.fallbackToRoot();
-              }
-            })
-            .catch(error => {
-              console.error('获取文件列表失败，自动切换到根目录:', error);
+        async loadCurrentFileManagerList({ fallback = false } = {}) {
+          const params = this.buildFileManagerApiParams();
+          const requestId = ++this.fileManager.listRequestId;
+          const isCurrent = () => requestId === this.fileManager.listRequestId && this.isCurrentFileManagerList(params);
+          try {
+            const { data } = await axios.get('/file_list', { params });
+            if (!isCurrent()) return;
+            if (!data.success) throw new Error(data.message);
+            this.applyFileManagerList(data.data, params);
+            this.detectFileManagerNamingMode();
+            this.refineAutoPageSizeAfterRender('filemanager');
+          } catch (error) {
+            if (!isCurrent()) return;
+            console.error('获取文件列表失败:', error);
+            if (fallback && params.folder_id !== 'root') {
               this.fallbackToRoot();
-            });
+            } else {
+              this.fileManager.hasLoaded = true;
+            }
+          }
         },
 
         // fallback到根目录的方法
@@ -14277,8 +14279,8 @@ export default {
             return;
           }
 
-          // 点击表格内保留选中；表格外（含分页、面包屑等）取消选中
-          if (!event.target.closest('.table.selectable-files')) {
+          // 在表格及分类整理面板内保留选中状态。
+          if (!event.target.closest('.table.selectable-files, .library-transfer-organize, .library-batch-organize')) {
             this.clearFileManagerSelection();
           }
         },
