@@ -89,6 +89,8 @@ except ImportError:
 from app.utils.transfer_classification import (
     normalize_transfer_classification, resolve_transfer_destination,
 )
+from app.utils.transfer_operation_lock import transfer_operation_lock
+from app.utils.transfer_organize import paths_overlap
 
 _SCRIPT_LOGGER = None
 
@@ -2997,7 +2999,7 @@ class Quark:
         ).json()
         return response
 
-    def query_task(self, task_id, quiet=False):
+    def query_task(self, task_id, quiet=False, *, max_attempts=None):
         """quiet=True 时不打印轮询进度（用于 dir_check_and_save 递归转存，避免刷屏）"""
         retry_index = 0
         line_started = False
@@ -3038,6 +3040,8 @@ class Quark:
                     print(".", end="", flush=True)
 
             retry_index += 1
+            if max_attempts is not None and retry_index >= max_attempts:
+                break
             time.sleep(0.500)
         return response
 
@@ -6465,7 +6469,13 @@ def _original_has_contents(account, original, root):
     return bool(files)
 
 
-def _resolve_task_destination(account, task, source, config_path, tmdb_services):
+def _check_transfer_move_paths(path, pending_moves):
+    if any(paths_overlap(path, move[field]) for move in pending_moves.values()
+           for field in ("source_path", "target_path")):
+        raise RuntimeError("目录移动等待核验，请到「文件整理」确认旧媒体分类整理结果")
+
+
+def _resolve_task_destination(account, task, source, config_path, tmdb_services, pending_moves):
     original = task_original_save_path(task)
     if not original or source is None:
         return {"effective_save_path": original, "reason": "fixed"}
@@ -6494,6 +6504,7 @@ def _resolve_task_destination(account, task, source, config_path, tmdb_services)
                 service = tmdb_services[key]
             decision = resolve_transfer_destination(current, settings, service, classification=classification)
             decision["effective_save_path"] = normalize_save_path(decision["effective_save_path"])
+            _check_transfer_move_paths(decision["effective_save_path"], pending_moves)
             if decision["effective_save_path"] != original:
                 if account._has_owned_transfer_record(current):
                     reason = "existing_records"
@@ -6555,7 +6566,18 @@ def _ensure_task_directory(account, path):
 
 
 def do_save(account, tasklist=None, ignore_execution_rules=False, *, config_path=None, runtime_updates=None):
-    tasklist = tasklist or []
+    if not tasklist:
+        return
+    with transfer_operation_lock(config_path or CONFIG_PATH, wait=True):
+        db = RecordDB()
+        try:
+            pending_moves = db.get_task_transfer_moves()
+        finally:
+            db.close()
+        _do_save(account, tasklist, ignore_execution_rules, config_path, runtime_updates, pending_moves)
+
+
+def _do_save(account, tasklist, ignore_execution_rules, config_path, runtime_updates, pending_moves):
     tmdb_services = {}
     print("🧩 载入插件")
     plugins, CONFIG_DATA["plugins"], task_plugins_config = Config.load_plugins(
@@ -6766,8 +6788,10 @@ def do_save(account, tasklist=None, ignore_execution_rules=False, *, config_path
             # 收尾清除；预清只会让页面数字抖动一下（先归零再回弹）。
             _mark_task_attempted()
             try:
-                decision = _resolve_task_destination(account, task, source, config_path, tmdb_services)
+                _check_transfer_move_paths(task_original_save_path(task), pending_moves)
+                decision = _resolve_task_destination(account, task, source, config_path, tmdb_services, pending_moves)
                 actual_path = decision["effective_save_path"]
+                _check_transfer_move_paths(actual_path, pending_moves)
                 _ensure_task_directory(account, actual_path)
             except Exception as exc:
                 message = f"确定转存目录失败: {exc}"

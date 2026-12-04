@@ -26,6 +26,7 @@ try:
 except Exception:
     PanSou = None
 from datetime import timedelta, datetime
+from functools import wraps
 import subprocess
 import requests
 import hashlib
@@ -68,6 +69,10 @@ from sdk.douban_service import douban_service, DoubanService
 from utils.task_extractor import TaskExtractor
 from utils.transfer_classification import (
     normalize_task_classification, normalize_transfer_classification,
+)
+from app.utils.transfer_operation_lock import TransferOperationBusy, transfer_operation_lock
+from app.utils.transfer_organize import (
+    list_transfer_organize_tasks, move_transfer_organize, paths_overlap, preview_transfer_organize,
 )
 from utils.season_match import (
     binding_sync_should_overwrite_season,
@@ -417,6 +422,17 @@ def _attach_transfer_destinations(config):
             task["transfer_destination"] = destination
 
 
+def _transfer_file_operation(view):
+    @wraps(view)
+    def locked_view(*args, **kwargs):
+        try:
+            with transfer_operation_lock(CONFIG_PATH):
+                return view(*args, **kwargs)
+        except TransferOperationBusy as exc:
+            return jsonify({"success": False, "message": str(exc)}), 409
+    return locked_view
+
+
 def _validated_destination_request(params, *, child_path=None):
     """Validate task-scoped operations against the server's current physical destination."""
     name = str(params.get("task_name") or "").strip()
@@ -435,6 +451,8 @@ def _validated_destination_request(params, *, child_path=None):
     settings = {**settings, "transfer_classification": normalize_transfer_classification(settings.get("transfer_classification"))}
     rdb = RecordDB()
     try:
+        if rdb.get_task_transfer_move(name, original):
+            raise ValueError("目录移动等待核验，请到「文件整理」确认旧媒体分类整理结果")
         pinned = rdb.get_task_destination(name, original)
     finally:
         rdb.close()
@@ -504,6 +522,9 @@ def _purge_task_state_safe(task_name, save_path=None, remaining_tasks=None):
         try:
             cal_db = CalendarDB()
             rdb = RecordDB()
+            if any(key_name == name and (not path or key_path == path)
+                   for key_name, key_path in rdb.get_task_transfer_moves()):
+                return
             if same_name_survivors:
                 if not path:
                     # 同名任务仍存活且无路径信息，无法精确区分，保守跳过
@@ -3867,9 +3888,9 @@ def _frontend_scripts():
         js_file = (entry or {}).get("file") or ""
         if not js_file:
             raise ValueError("manifest 缺少入口文件")
-        return (
-            f'<script type="module" crossorigin src="/static/dist/{js_file}"></script>'
-        )
+        styles = [f'<link rel="stylesheet" href="/static/dist/{css}">' for css in entry.get("css", [])]
+        script = f'<script type="module" crossorigin src="/static/dist/{js_file}"></script>'
+        return "\n  ".join([*styles, script])
     except Exception:
         return (
             "<!-- 前端尚未构建：请进入 frontend/ 执行 npm install && npm run build -->"
@@ -4115,6 +4136,7 @@ def format_array_config_for_display(value):
 
 # 更新数据
 @app.route("/update", methods=["POST"])
+@_transfer_file_operation
 def update():
     global config_data
     if not is_login():
@@ -4138,6 +4160,13 @@ def update():
             if not isinstance(tasks, list) or any(not isinstance(task, dict) for task in tasks):
                 raise ValueError("任务列表格式无效")
             previous = {_task_path_key(task): task for task in old_tasks}
+            new_keys = [_task_path_key(task) for task in tasks]
+            rdb = RecordDB()
+            try:
+                if any(key in previous and new_keys.count(key) != 1 for key in rdb.get_task_transfer_moves()):
+                    raise ValueError("请先在「文件整理」核验目录移动，再删除任务或修改任务名称、原保存路径")
+            finally:
+                rdb.close()
             for task in tasks:
                 task.pop("transfer_destination", None)
                 task.pop("_task_save_path", None)
@@ -6460,6 +6489,7 @@ def get_savepath_detail():
 
 
 @app.route("/delete_file", methods=["POST"])
+@_transfer_file_operation
 def delete_file():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
@@ -6543,7 +6573,84 @@ def delete_file():
     return jsonify(response)
 
 
+@app.route("/api/transfer_organize/tasks")
+def transfer_organize_tasks():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"}), 401
+    try:
+        config = Config.read_json(CONFIG_PATH)
+        db = RecordDB()
+        try:
+            data = list_transfer_organize_tasks(config, db)
+        finally:
+            db.close()
+        return jsonify({"success": True, "data": data})
+    except Exception:
+        logging.exception("读取旧媒体整理任务失败")
+        return jsonify({"success": False, "message": "无法读取整理任务"}), 500
+
+
+def _transfer_organize_request(*, execute=False):
+    params = request.get_json(silent=True)
+    if not isinstance(params, dict):
+        raise ValueError("请求格式无效")
+    name = params.get("task_name")
+    original = params.get("task_save_path")
+    if not isinstance(name, str) or not name.strip() or not isinstance(original, str) or not original.strip():
+        raise ValueError("缺少任务名称或原保存路径")
+    config = Config.read_json(CONFIG_PATH)
+    cookies = config.get("cookie")
+    if not isinstance(cookies, list) or not cookies or not cookies[0]:
+        raise ValueError("请先配置首个夸克转存账号")
+    account = Quark(cookies[0], 0)
+    api_key = str(config.get("tmdb_api_key") or "").strip()
+    service = TMDBService(api_key=api_key) if api_key else None
+    db = RecordDB()
+    try:
+        plan = preview_transfer_organize(config, db, account, service, (name.strip(), normalize_save_path(original)))
+        if not execute:
+            return plan
+        if not plan["can_move"]:
+            raise ValueError(plan["message"] or "当前不能移动此目录，请重新预览")
+        if any(plan.get(field) != params.get(field) for field in ("source_path", "target_path", "source_fid")):
+            raise ValueError("预览后源目录或分类结果已变化，请重新预览")
+        return move_transfer_organize(db, account, plan)
+    finally:
+        db.close()
+
+
+@app.route("/api/transfer_organize/preview", methods=["POST"])
+def transfer_organize_preview():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"}), 401
+    try:
+        return jsonify({"success": True, "data": _transfer_organize_request()})
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception:
+        logging.exception("预览旧媒体整理失败")
+        return jsonify({"success": False, "message": "无法读取网盘目录或分类信息"}), 502
+
+
+@app.route("/api/transfer_organize/move", methods=["POST"])
+def transfer_organize_move():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"}), 401
+    try:
+        with transfer_operation_lock(CONFIG_PATH, exclusive=True):
+            data = _transfer_organize_request(execute=True)
+    except (TransferOperationBusy, ValueError) as exc:
+        return jsonify({"success": False, "message": str(exc)}), 409
+    except Exception:
+        logging.exception("整理旧媒体失败")
+        return jsonify({"success": False, "message": "暂时无法确认网盘目录状态，请刷新列表后核验"}), 502
+    if data["status"] == "moved":
+        notify_calendar_changed("transfer_organize")
+    return jsonify({"success": True, "data": data})
+
+
 @app.route("/move_file", methods=["POST"])
+@_transfer_file_operation
 def move_file():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
@@ -6590,6 +6697,7 @@ def move_file():
 
 
 @app.route("/extract_file", methods=["POST"])
+@_transfer_file_operation
 def extract_file():
     """云解压压缩文件（文件整理页面使用）"""
     if not is_login():
@@ -6652,6 +6760,7 @@ def extract_file():
 
 
 @app.route("/create_folder", methods=["POST"])
+@_transfer_file_operation
 def create_folder():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
@@ -6715,6 +6824,7 @@ def create_folder():
 
 # 添加任务接口
 @app.route("/api/add_task", methods=["POST"])
+@_transfer_file_operation
 def add_task():
     global config_data
     # 验证token
@@ -7979,6 +8089,7 @@ def get_accounts_detail():
 
 # 重置文件夹（删除文件夹内所有文件和相关记录）
 @app.route("/reset_folder", methods=["POST"])
+@_transfer_file_operation
 def reset_folder():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
@@ -7994,6 +8105,9 @@ def reset_folder():
             return jsonify({"success": False, "message": "账号索引无效"})
         rdb = RecordDB()
         try:
+            if account_index == 0 and any(paths_overlap(path, move[field]) for move in rdb.get_task_transfer_moves().values()
+                                          for field in ("source_path", "target_path")):
+                raise ValueError("目录移动等待核验，请到「文件整理」确认旧媒体分类整理结果")
             if scoped:
                 name, original, path = scoped
                 destinations = rdb.get_task_destinations()
@@ -8370,6 +8484,7 @@ def _directory_files_by_id(account, path):
 
 # 批量重命名
 @app.route("/batch_rename", methods=["POST"])
+@_transfer_file_operation
 def batch_rename():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
@@ -8454,6 +8569,7 @@ def batch_rename():
 
 # 撤销重命名接口
 @app.route("/undo_rename", methods=["POST"])
+@_transfer_file_operation
 def undo_rename():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
@@ -11072,6 +11188,7 @@ def _initialize_manual_movie_metadata(cal_db, tmdb_service, tmdb_id, task_final_
 
 # 编辑追剧日历元数据：修改任务名、任务类型、重绑 TMDB
 @app.route("/api/calendar/edit_metadata", methods=["POST"])
+@_transfer_file_operation
 def calendar_edit_metadata():
     try:
         if not is_login():
@@ -11137,6 +11254,12 @@ def calendar_edit_metadata():
         saved_season_name = ''
 
         if new_task_name and new_task_name != task_name:
+            rdb = RecordDB()
+            try:
+                if rdb.get_task_transfer_move(*_task_path_key(target)):
+                    return jsonify({"success": False, "message": "请先在「文件整理」核验目录移动"}), 409
+            finally:
+                rdb.close()
             target['taskname'] = new_task_name
             target['task_name'] = new_task_name
             changed = True

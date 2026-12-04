@@ -1864,8 +1864,12 @@
             </div>
           </div>
 
-          <div v-if="activeTab === 'filemanager'" class="glass-tab">
+          <!-- 保留整理组件的移动结果，切换标签页后仍能刷新任务目的地 -->
+          <div v-show="activeTab === 'filemanager'" :class="{ 'glass-tab': activeTab === 'filemanager' }">
             <div style="height: 20px;"></div>
+            <transfer-organize :active="activeTab === 'filemanager'"
+                               @changed="refreshTransferDestinations(); refreshCurrentFolderCache()"></transfer-organize>
+            <template v-if="activeTab === 'filemanager'">
             <!-- 账号选择栏 -->
             <div class="row file-manager-account-selector">
               <div class="col-12">
@@ -2118,6 +2122,7 @@
                 </div>
               </div>
             </div>
+            </template>
           </div>
 
           <!-- 影视发现页面 -->

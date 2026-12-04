@@ -198,6 +198,19 @@ class RecordDB:
         )
         ''')
 
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS task_transfer_moves (
+            task_name TEXT NOT NULL,
+            task_save_path TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            target_path TEXT NOT NULL,
+            source_fid TEXT NOT NULL,
+            rule_id TEXT NOT NULL DEFAULT '',
+            rule_name TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (task_name, task_save_path)
+        )
+        ''')
+
     def close(self):
         if self.conn:
             try:
@@ -276,6 +289,123 @@ class RecordDB:
                 (new_name, old_name, path),
             )
             return bool(pin.rowcount or records.rowcount)
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def get_task_transfer_moves(self):
+        """读取未完成的目录迁移，以 (任务名, 规范化的任务原路径) 为键。"""
+        cursor = self.conn.cursor()
+        cursor.row_factory = sqlite3.Row
+        cursor.execute('SELECT * FROM task_transfer_moves')
+        return {(row['task_name'], row['task_save_path']): dict(row) for row in cursor}
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def get_task_transfer_move(self, name, original):
+        """读取指定任务尚未完成的目录迁移。"""
+        cursor = self.conn.cursor()
+        cursor.row_factory = sqlite3.Row
+        cursor.execute(
+            'SELECT * FROM task_transfer_moves WHERE task_name = ? AND task_save_path = ?',
+            (str(name or '').strip(), normalize_save_path(original)),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def begin_task_transfer_move(self, name, original, *, source_path, target_path, source_fid,
+                                 rule_id='', rule_name=''):
+        """在操作网盘前提交迁移日志，同一任务的重试沿用原日志。"""
+        name = str(name or '').strip()
+        original = normalize_save_path(original)
+        with self.conn:
+            self.conn.execute('BEGIN IMMEDIATE')
+            pending = self.get_task_transfer_move(name, original)
+            if pending is not None:
+                return pending
+
+            source = normalize_save_path(source_path)
+            target = normalize_save_path(target_path)
+            fid = str(source_fid) if source_fid is not None else ''
+            if not name or not source or source != original:
+                raise ValueError('任务或源目录已变更，请重新预览')
+            for path in (source, target):
+                if not path or '\x00' in path or any(part.strip() in ('.', '..') for part in path.split('/')):
+                    raise ValueError('迁移目录无效')
+            if save_path_matches(target, source) or save_path_matches(source, target):
+                raise ValueError('迁移目录与源目录重叠')
+            if not fid.strip():
+                raise ValueError('缺少源目录 FID')
+
+            pin = self.get_task_destination(name, original)
+            if pin is not None and normalize_save_path(pin['effective_save_path']) != source:
+                raise ValueError('任务的固定目录已变更，请重新预览')
+            self.conn.execute(
+                'INSERT INTO task_transfer_moves '
+                '(task_name, task_save_path, source_path, target_path, source_fid, rule_id, rule_name) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (name, original, source, target, fid,
+                 str(rule_id) if rule_id is not None else '', str(rule_name) if rule_name is not None else ''),
+            )
+            return self.get_task_transfer_move(name, original)
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def finish_task_transfer_move(self, name, original, *, target_path, source_fid):
+        """网盘确认迁移后，原子切换固定目录、迁移历史并删除日志。"""
+        name = str(name or '').strip()
+        original = normalize_save_path(original)
+        target = normalize_save_path(target_path)
+        fid = str(source_fid) if source_fid is not None else ''
+        with self.conn:
+            self.conn.execute('BEGIN IMMEDIATE')
+            pending = self.get_task_transfer_move(name, original)
+            pin = self.get_task_destination(name, original)
+            if pending is None:
+                if target and pin is not None and normalize_save_path(pin['effective_save_path']) == target:
+                    return pin
+                raise ValueError('任务没有未完成的目录迁移')
+            if pending['target_path'] != target or pending['source_fid'] != fid:
+                raise ValueError('迁移目标目录或源目录 FID 与日志不一致')
+            source = pending['source_path']
+            if pin is not None and normalize_save_path(pin['effective_save_path']) != source:
+                raise ValueError('任务的固定目录已变更')
+
+            self.conn.execute('''
+                INSERT INTO task_transfer_destinations
+                    (task_name, task_save_path, effective_save_path, rule_id, rule_name, reason)
+                VALUES (?, ?, ?, ?, ?, 'matched')
+                ON CONFLICT (task_name, task_save_path) DO UPDATE SET
+                    effective_save_path = excluded.effective_save_path,
+                    rule_id = excluded.rule_id,
+                    rule_name = excluded.rule_name,
+                    reason = excluded.reason
+                ''', (name, original, target, pending['rule_id'], pending['rule_name']))
+            # 旧转存记录补上任务归属，一般改名记录沿用原归属以供撤销。
+            self.conn.execute('''
+                UPDATE transfer_records
+                SET save_path = :target || substr(normalize_save_path(save_path), length(:source) + 1),
+                    task_save_path = CASE
+                        WHEN task_name <> 'rename' AND normalize_save_path(task_save_path) = '' THEN :original
+                        ELSE task_save_path
+                    END
+                WHERE (task_name = :name OR task_name = 'rename')
+                  AND normalize_save_path(task_save_path) IN ('', :original)
+                  AND record_belongs_to_task_path(save_path, NULL, :source, 0)
+                ''', {'name': name, 'original': original, 'source': source, 'target': target})
+            self.conn.execute(
+                'DELETE FROM task_transfer_moves WHERE task_name = ? AND task_save_path = ?', (name, original),
+            )
+            return self.get_task_destination(name, original)
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def abort_task_transfer_move(self, name, original, *, target_path, source_fid):
+        """仅在调用方确认网盘未移动目录时，删除完全匹配的迁移日志。"""
+        fid = str(source_fid) if source_fid is not None else ''
+        with self.conn:
+            cursor = self.conn.execute(
+                'DELETE FROM task_transfer_moves WHERE task_name = ? AND task_save_path = ? '
+                'AND target_path = ? AND source_fid = ?',
+                (str(name or '').strip(), normalize_save_path(original), normalize_save_path(target_path), fid),
+            )
+            return cursor.rowcount == 1
 
     @retry_on_locked(max_retries=3, base_delay=0.1)
     def add_record(self, task_name, original_name, renamed_to, file_size, modify_date,
