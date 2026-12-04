@@ -770,6 +770,7 @@
                 </div>
               </div>
             </div>
+            <transfer-classification-settings v-model="formData.task_settings.transfer_classification"></transfer-classification-settings>
             </div>
 
             <div data-toggle="collapse" class="glass-config-toggle-wrap" data-target="#cfg_display" aria-expanded="false" aria-controls="cfg_display" @click="syncConfigExpandAll">
@@ -1445,15 +1446,20 @@
                     </div>
                   </div>
                   <div class="task-field">
-                    <label class="col-form-label">保存路径</label>
+                    <label class="col-form-label">原保存路径</label>
                     <div class="input-group">
                       <input type="text" name="savepath[]" class="form-control" v-model="task.savepath" placeholder="必填" @focus="focusTaskname(task.__originalIndex !== undefined ? task.__originalIndex : index, task)" @input="onSavepathChange(task.__originalIndex !== undefined ? task.__originalIndex : index, task)">
                       <div class="input-group-append">
                         <button class="btn btn-outline-secondary" type="button" v-if="smart_param.savepath && smart_param.index == (task.__originalIndex !== undefined ? task.__originalIndex : index) && task.savepath != smart_param.origin_savepath" @click="task.savepath = smart_param.origin_savepath" title="恢复保存路径"><i class="bi bi-reply"></i></button>
                         <button class="btn btn-outline-secondary" type="button" @click="showSavepathSelect(task.__originalIndex !== undefined ? task.__originalIndex : index)" title="选择保存到的文件夹"><i class="bi bi-folder"></i></button>
-                        <button type="button" class="btn btn-outline-secondary" @click="resetFolderContent(task.__originalIndex !== undefined ? task.__originalIndex : index)" title="重置文件夹：此操作将删除当前保存路径中的所有文件及相关转存记录，且不可恢复，请谨慎操作"><i class="bi bi-folder-x"></i></button>
                       </div>
                     </div>
+                  </div>
+                  <div class="task-field task-field-full">
+                    <transfer-classification-task v-model="task.transfer_classification" :original-path="task.savepath"
+                      :destination="getTaskTransferDestination(task)" :changed="isTaskTransferConfigChanged(task)"
+                      @browse="openTaskDestination(task)" @rename="openTaskDestination(task, true)" @reset="resetFolderContent(task)">
+                    </transfer-classification-task>
                   </div>
                   <div class="task-field task-field-full" :title="task.use_sequence_naming || task.use_episode_naming ? (task.use_sequence_naming ? '输入带{}占位符的重命名格式，如：剧名 - S01E{}、剧名.S03E{}等，{}将被替换为集序号（按文件名和修改日期智能排序），目录中的文件夹会被自动过滤' : '输入带[]占位符的重命名格式，如：剧名 - S01E[]、剧名.S03E[]等，[]将被替换为从文件名中提取的集编号，目录中的文件夹会被自动过滤') : '可用作筛选，只转存匹配到文件名的文件，留空则直接转存所有文件'">
                     <label class="col-form-label">命名规则</label>
@@ -2670,6 +2676,24 @@
       </div>
     </div>
 
+    <!-- 模态框 任务实际转存目录 -->
+    <div class="modal" tabindex="-1" id="taskDestinationModal" aria-labelledby="taskDestinationModalTitle">
+      <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+          <div class="modal-header">
+            <h5 class="modal-title" id="taskDestinationModalTitle">任务实际转存目录</h5>
+            <button type="button" class="close" data-dismiss="modal" aria-label="关闭"><span aria-hidden="true">×</span></button>
+          </div>
+          <div class="modal-body">
+            <task-destination-browser :context="taskDestinationBrowser" @changed="showToast($event)"></task-destination-browser>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-dismiss="modal">关闭</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 模态框 文件选择 -->
     <div class="modal" tabindex="-1" id="fileSelectModal" :class="{'savepath-select-mode': isSavepathSelectModal()}">
       <div class="modal-dialog modal-lg">
@@ -3008,16 +3032,22 @@
                 </div>
               </div>
               <div class="form-group row">
-                <label class="col-sm-2 col-form-label">保存路径</label>
+                <label class="col-sm-2 col-form-label">原保存路径</label>
                 <div class="col-sm-10">
                   <div class="input-group">
                     <input type="text" name="savepath[]" class="form-control" v-model="createTask.taskData.savepath" placeholder="必填" @focus="focusTaskname(-1, createTask.taskData)" @input="onSavepathChange(-1, createTask.taskData)">
                     <div class="input-group-append">
                       <button class="btn btn-outline-secondary" type="button" v-if="smart_param.savepath && smart_param.index == -1 && createTask.taskData.savepath != smart_param.origin_savepath" @click="createTask.taskData.savepath = smart_param.origin_savepath" title="恢复保存路径"><i class="bi bi-reply"></i></button>
                       <button class="btn btn-outline-secondary" type="button" @click="showSavepathSelect(-1)" title="选择保存到的文件夹"><i class="bi bi-folder"></i></button>
-                      <button type="button" class="btn btn-outline-secondary" @click="resetFolderContent(-1)" title="重置文件夹：此操作将删除当前保存路径中的所有文件及相关转存记录，且不可恢复，请谨慎操作"><i class="bi bi-folder-x"></i></button>
                     </div>
                   </div>
+                </div>
+              </div>
+              <div class="form-group row">
+                <div class="col-sm-10 offset-sm-2">
+                  <transfer-classification-task v-model="createTask.taskData.transfer_classification" :original-path="createTask.taskData.savepath" draft
+                    :destination="getTaskTransferDestinationForDraft()">
+                  </transfer-classification-task>
                 </div>
               </div>
               <div class="form-group row" :title="createTask.taskData.use_sequence_naming || createTask.taskData.use_episode_naming ? (createTask.taskData.use_sequence_naming ? '输入带{}占位符的重命名格式，如：剧名 - S01E{}、剧名.S03E{}等，{}将被替换为集序号（按文件名和修改日期智能排序），目录中的文件夹会被自动过滤' : '输入带[]占位符的重命名格式，如：剧名 - S01E[]、剧名.S03E[]等，[]将被替换为从文件名中提取的集编号，目录中的文件夹会被自动过滤') : '可用作筛选，只转存匹配到文件名的文件，留空则直接转存所有文件'">

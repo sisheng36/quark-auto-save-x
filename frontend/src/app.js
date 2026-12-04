@@ -2,6 +2,7 @@
   import { collectFailedTaskNames, taskDisplayName } from './taskShareBan.js';
   import { initPwa, installApp, applyUpdate, clearRuntimeCaches, dismissInstallHint } from './pwa.js';
   import { initSidebarDrawer } from './sidebarDrawer.js';
+  import { isValidClassificationRoot, makeDefaultTransferClassification, normalizeTaskPath, taskForWrite, taskIdentity, taskTransferInputs, taskTransferPolicy } from './components/transferClassification.js';
 
   // 拼音工具函数：将中文转为拼音（小写），用于排序比较。
   // 排序比较器会反复调用，因此按任务名缓存转换结果，避免 O(n log n) 次全量转拼音。
@@ -304,6 +305,7 @@ export default {
           episode_patterns: [],
           tv_show_keywords: [],
           task_settings: {
+            transfer_classification: makeDefaultTransferClassification(),
             movie_save_path: "电影目录前缀/片名 (年份)",
             tv_save_path: "剧集目录前缀/剧名 (年份)/剧名 - S季数",
             anime_save_path: "动画目录前缀/剧名 (年份)/剧名 - S季数",
@@ -515,6 +517,10 @@ export default {
         },
         activeTab: 'overview',
         configModified: false,
+        transferTaskSnapshots: new WeakMap(),
+        transferRefreshId: 0,
+        transferRefreshAppliedId: 0,
+        taskDestinationBrowser: null,
         // 总览页：按时段变化的问候语（含当前时段 key，用于定时器检测变化）
         overviewGreeting: { text: '', emoji: '', dateText: '', period: '' },
         // 总览页：转存记录统计（今日转存数/大小、累计记录数/大小）
@@ -768,8 +774,9 @@ export default {
           progressByTaskName: {},
           progressByShowName: {},
           // 当日更新数据（来源：/api/calendar/today_updates_local）
-          todayUpdatesByTaskName: {}, // { [task_name]: true }
-          todayUpdatesByPath: {}, // { [save_path]: true }
+          todayUpdatesByTaskIdentity: {}, // { [taskIdentity]: true }
+          todayUpdatesByTaskName: {}, // 仅用于缺少路径的旧记录
+          todayUpdatesByPath: {}, // 仅用于缺少任务名的旧记录
           todayUpdatesByShow: {},     // { [show_name]: Set(keys) }，key: 'S01E02' 或 'D:YYYY-MM-DD'
           // 按 tmdb_id 缓存 content_type，避免为每集重复查询（性能优化）
           contentTypeByTmdbId: {}, // { [tmdb_id]: content_type }
@@ -2062,6 +2069,7 @@ export default {
                       // 更新签名，触发热更新
                       this.tasklistLatestFilesSignature = sig;
                       this.taskLatestFiles = latestFiles;
+                      void this.refreshTransferDestinations();
                       // 重新加载任务元数据，确保海报和元数据能热更新
                       await this.loadTasklistMetadata();
                     }
@@ -2125,6 +2133,9 @@ export default {
                 this.appSSE.addEventListener('calendar_changed', (ev) => {
                   let reason = '';
                   try { reason = JSON.parse((ev && ev.data) || '{}').reason || ''; } catch (e) {}
+                  if (['crontab_task_completed', 'manual_task_completed', 'reset_folder'].includes(reason)) {
+                    void this.refreshTransferDestinations();
+                  }
                   if (reason === 'task_error'
                       || reason === 'crontab_task_completed'
                       || reason === 'manual_task_completed'
@@ -2224,6 +2235,8 @@ export default {
           try {
             if (!task) return '';
             const path = this.getTaskSavePath(task);
+            const identity = taskIdentity(task, path);
+            if (identity && Object.hasOwn(this.taskLatestFiles || {}, identity)) return this.taskLatestFiles[identity];
             if (path && this.taskLatestFiles && this.taskLatestFiles[path]) return this.taskLatestFiles[path];
             const calendarTask = typeof task === 'object' ? this.getCalendarTaskForTask(task) : null;
             if (calendarTask && calendarTask.latest_file) return calendarTask.latest_file;
@@ -2235,6 +2248,8 @@ export default {
           try {
             if (!task) return null;
             const path = this.getTaskSavePath(task);
+            const identity = taskIdentity(task, path);
+            if (identity && Object.hasOwn(this.taskLatestRecords || {}, identity)) return this.taskLatestRecords[identity];
             if (path && this.taskLatestRecords && this.taskLatestRecords[path]) return this.taskLatestRecords[path];
             const calendarTask = typeof task === 'object' ? this.getCalendarTaskForTask(task) : null;
             if (calendarTask && calendarTask.latest_record) return calendarTask.latest_record;
@@ -3648,7 +3663,10 @@ export default {
             const tname = t.task_name;
             const sname = t.show_name;
             const path = this.getTaskSavePath(t);
-            const prog = (path && progressByTaskName[path]) || progressByTaskName[tname];
+            const identity = taskIdentity(t, path);
+            const prog = identity && Object.hasOwn(this.taskLatestFiles || {}, identity)
+              ? progressByTaskName[identity]
+              : (path && progressByTaskName[path]) || progressByTaskName[tname];
             if (sname && prog) {
               result[sname] = pickNewer(result[sname], prog);
             }
@@ -4996,9 +5014,8 @@ export default {
                         if (dataRes.data && dataRes.data.success) {
                           const cfg = dataRes.data.data || {};
                           const oldTaskCount = (this.formData.tasklist || []).length;
-                          // 后端推送导致的任务列表更新，不应触发"未保存修改"提示
-                          this.suppressConfigModifiedOnce = true;
-                          this.formData.tasklist = cfg.tasklist || [];
+                          if (this.configModified) return;
+                          this.replaceConfiguredTasklist(cfg.tasklist || []);
                           this.snapshotTaskShareResourceIds();
                           // 同步任务名集合用于筛选
                           this.calendar.taskNames = (this.formData.tasklist || []).map(t => t.taskname).filter(Boolean);
@@ -6758,6 +6775,161 @@ export default {
               });
           }, 2000); // 延迟2秒执行，避免阻塞页面初始加载
         },
+        rememberLoadedTransferTasks(serverTasks) {
+          this.transferRefreshAppliedId = ++this.transferRefreshId;
+          serverTasks.forEach((serverTask, index) => {
+            const localTask = this.formData.tasklist[index];
+            if (localTask) {
+              this.transferTaskSnapshots.set(localTask, {
+                key: taskIdentity(serverTask),
+                inputs: taskTransferInputs(localTask),
+                policy: taskTransferPolicy(serverTask),
+                destination: serverTask.transfer_destination || null
+              });
+            }
+          });
+        },
+        replaceConfiguredTasklist(serverTasks) {
+          this.suppressConfigModifiedOnce = true;
+          this.formData.tasklist = serverTasks.map(taskForWrite);
+          this.rememberLoadedTransferTasks(serverTasks);
+        },
+        getTaskTransferDestination(task) {
+          const saved = this.transferTaskSnapshots.get(task);
+          return saved && saved.inputs === taskTransferInputs(task) && saved.destination?.effective_save_path ? saved.destination : null;
+        },
+        getTaskTransferDestinationForDraft() {
+          if (!this.createTask.isEditMode || this.createTask.editTaskIndex == null) return null;
+          const saved = this.formData.tasklist[this.createTask.editTaskIndex];
+          if (!saved || taskTransferInputs(saved) !== taskTransferInputs(this.createTask.taskData)) return null;
+          return this.getTaskTransferDestination(saved);
+        },
+        isTaskTransferConfigChanged(task) {
+          const saved = this.transferTaskSnapshots.get(task);
+          return !!saved && saved.inputs !== taskTransferInputs(task);
+        },
+        async refreshTransferDestinations() {
+          if (!this.configHasLoaded) return false;
+          const id = ++this.transferRefreshId;
+          try {
+            const { data } = await axios.get('/data', { params: { _: Date.now() } });
+            const serverTasks = data.data?.tasklist;
+            if (!data.success || !Array.isArray(serverTasks)) return false;
+            if (id < this.transferRefreshAppliedId) return false;
+            this.transferRefreshAppliedId = id;
+            const byKey = new Map(serverTasks.map(task => [taskIdentity(task), task]));
+            for (const task of this.formData.tasklist) {
+              const saved = this.transferTaskSnapshots.get(task);
+              if (!saved?.key) continue;
+              const remote = byKey.get(saved.key);
+              this.transferTaskSnapshots.set(task, {
+                ...saved,
+                destination: remote && taskTransferPolicy(remote) === saved.policy ? remote.transfer_destination || null : null
+              });
+            }
+            return true;
+          } catch (error) {
+            console.debug('刷新实际转存目录失败:', error.message);
+            return false;
+          }
+        },
+        async getTaskDestinationParams(task) {
+          if (!this.formData.tasklist.includes(task) || this.isTaskTransferConfigChanged(task)) {
+            this.showToast('请先保存原路径和分类设置');
+            return null;
+          }
+          if (!await this.refreshTransferDestinations()) {
+            this.showToast('无法核对实际转存目录，请稍后重试');
+            return null;
+          }
+          const destination = this.formData.tasklist.includes(task) ? this.getTaskTransferDestination(task) : null;
+          const saved = this.transferTaskSnapshots.get(task);
+          if (!destination || !saved?.key) {
+            this.showToast('实际转存目录待判定，请保存并运行任务');
+            return null;
+          }
+          const [taskName, taskSavePath] = JSON.parse(saved.key);
+          return {
+            task_name: taskName,
+            task_save_path: taskSavePath,
+            save_path: destination.effective_save_path,
+            account_index: 0
+          };
+        },
+        async openTaskDestination(task, startWithPreview = false) {
+          const params = await this.getTaskDestinationParams(task);
+          if (!params) return;
+          this.taskDestinationBrowser = {
+            params,
+            startWithPreview: startWithPreview && params.save_path !== '/',
+            naming: {
+              pattern: task.pattern || '',
+              replace: task.replace || '',
+              sequence_start: task.sequence_start || '',
+              naming_mode: task.use_sequence_naming ? 'sequence' : (task.use_episode_naming ? 'episode' : 'regex'),
+              include_folders: !task.use_sequence_naming && !task.use_episode_naming,
+              filterwords: task.filterwords || ''
+            }
+          };
+          $('#taskDestinationModal')
+            .off('hidden.bs.modal.transferDestination')
+            .on('hidden.bs.modal.transferDestination', () => { this.taskDestinationBrowser = null; })
+            .modal('show');
+        },
+        validateTransferClassification(tasks = this.formData.tasklist) {
+          const rules = this.formData.task_settings.transfer_classification?.rules || [];
+          for (const [index, rule] of rules.entries()) {
+            const name = String(rule.name || '').trim();
+            if (!name || name === '.' || name === '..' || /[\/\\\x00-\x1f]/.test(name)) {
+              throw new Error('第 ' + (index + 1) + ' 条分类规则需要填写有效的目录名称');
+            }
+            if (!Number.isSafeInteger(rule.priority)) throw new Error('分类规则「' + name + '」的优先级必须为整数');
+            if (rule.media_type === 'all' && !rule.countries.length && !rule.languages.length && !rule.genres.length) {
+              throw new Error('分类规则「' + name + '」至少需要填写一组条件');
+            }
+          }
+          for (const task of tasks) {
+            if (!isValidClassificationRoot(task.transfer_classification?.root, task.savepath)) {
+              throw new Error('任务「' + task.taskname + '」的分类根目录必须是原保存路径或其上级目录');
+            }
+          }
+        },
+        validateDraftTransferClassification() {
+          const tasks = this.formData.tasklist.slice();
+          const index = this.createTask.editTaskIndex;
+          if (this.createTask.isEditMode && index != null && tasks[index]) {
+            tasks[index] = this.createTask.taskData;
+          } else {
+            tasks.push(this.createTask.taskData);
+          }
+          try {
+            this.validateTransferClassification(tasks);
+            return true;
+          } catch (error) {
+            this.createTask.error = error.message;
+            return false;
+          }
+        },
+        async postConfigUpdate() {
+          this.validateTransferClassification();
+          const tasks = this.formData.tasklist;
+          const submitted = tasks.map(task => ({
+            task,
+            key: taskIdentity(task),
+            inputs: taskTransferInputs(task),
+            policy: taskTransferPolicy(task)
+          }));
+          const response = await axios.post('/update', { ...this.formData, tasklist: tasks.map(taskForWrite) });
+          if (response.data.success) {
+            this.transferRefreshAppliedId = ++this.transferRefreshId;
+            for (const { task, key, inputs, policy } of submitted) {
+              const previous = this.transferTaskSnapshots.get(task);
+              this.transferTaskSnapshots.set(task, { key, inputs, policy, destination: previous?.inputs === inputs ? previous.destination : null });
+            }
+            void this.refreshTransferDestinations();
+          }
+          return response;
+        },
         fetchData() {
           axios.get('/data')
             .then(response => {
@@ -6766,7 +6938,7 @@ export default {
               if (typeof config_data.cookie === 'string')
                 config_data.cookie = [config_data.cookie];
               // 添加星期预设和执行周期模式
-              config_data.tasklist = config_data.tasklist.map(task => {
+              const serverTasks = (config_data.tasklist || []).map(task => {
                 if (!task.hasOwnProperty('runweek')) {
                   task.runweek = [1, 2, 3, 4, 5, 6, 7];
                 }
@@ -6788,7 +6960,8 @@ export default {
               
               // 直接赋值，排序通过计算属性处理（属于系统性加载，抑制未保存提示）
               this.suppressConfigModifiedOnce = true;
-              this.formData.tasklist = config_data.tasklist || [];
+              config_data.tasklist = serverTasks.map(taskForWrite);
+              this.formData.tasklist = config_data.tasklist;
               this.snapshotTaskShareResourceIds();
 
               // 获取所有任务父目录
@@ -6875,6 +7048,10 @@ export default {
                   auto_search_resources_on_edit: "enabled",
                   auto_extract_archive: "disabled"
                 };
+              }
+              const classification = config_data.task_settings.transfer_classification;
+              if (!classification || !Array.isArray(classification.rules)) {
+                config_data.task_settings.transfer_classification = makeDefaultTransferClassification();
               }
               // 确保电影命名规则字段存在，只在字段不存在时设置默认值，允许用户设置为空字符串
               if (config_data.task_settings.movie_naming_pattern === undefined) {
@@ -7021,6 +7198,7 @@ export default {
               // 后端加载配置属于系统性赋值，不应触发未保存提示
               this.suppressConfigModifiedOnce = true;
               this.formData = config_data;
+              this.rememberLoadedTransferTasks(serverTasks);
               
               setTimeout(() => {
                 this.configModified = false;
@@ -7094,7 +7272,7 @@ export default {
             }
           }
           
-          axios.post('/update', this.formData)
+          return this.postConfigUpdate()
             .then(response => {
               if (response.data.success) {
                 this.configModified = false;
@@ -7125,9 +7303,11 @@ export default {
                     this.watchFixedTaskAutoRerun();
                   }
                 } catch (e) {}
+                return true;
               } else {
                 // 错误信息仍然使用alert，确保用户看到
                 alert(response.data.message);
+                return false;
               }
             })
             .catch(error => {
@@ -9220,14 +9400,14 @@ export default {
           // 若不保存，集数范围等新增字段不会持久化，定时任务将按旧配置执行（可能转存范围外的集）
           if (this.configModified) {
             if (task_index != null) {
-              await this.saveConfig();
+              if (!await this.saveConfig()) return;
             } else if (!confirm('配置已修改但未保存，是否继续运行？')) {
               return;
             }
           }
           let body = {};
           if (task_index != null) {
-            const task = { ...this.formData.tasklist[task_index] };
+            const task = taskForWrite(this.formData.tasklist[task_index]);
             delete task.runweek;
             delete task.enddate;
             body = {
@@ -9259,7 +9439,7 @@ export default {
               if (done) {
                 this.modalLoading = false;
                 // 运行后刷新数据
-                this.fetchData();
+                await this.refreshTransferDestinations();
                 // 更新已转存数相关数据（后端已清除缓存，确保获取最新数据）
                 try {
                   await this.loadTaskLatestInfo();
@@ -9276,7 +9456,7 @@ export default {
                   const eventData = line.substring(5).trim();
                   if (eventData === '[DONE]') {
                     this.modalLoading = false;
-                    this.fetchData();
+                    await this.refreshTransferDestinations();
                     // 更新已转存数相关数据（后端已清除缓存，确保获取最新数据）
                     try {
                       await this.loadTaskLatestInfo();
@@ -11468,9 +11648,8 @@ export default {
                         if (dataRes.data && dataRes.data.success) {
                           const cfg = dataRes.data.data || {};
                           const oldTaskCount = (this.formData.tasklist || []).length;
-                          // 后端推送导致的任务列表更新，不应触发"未保存修改"提示
-                          this.suppressConfigModifiedOnce = true;
-                          this.formData.tasklist = cfg.tasklist || [];
+                          if (this.configModified) return;
+                          this.replaceConfiguredTasklist(cfg.tasklist || []);
                           this.snapshotTaskShareResourceIds();
                           // 同步任务名集合用于筛选
                           this.calendar.taskNames = (this.formData.tasklist || []).map(t => t.taskname).filter(Boolean);
@@ -12829,39 +13008,25 @@ export default {
         },
 
         // 重置文件夹内容（删除所有文件和记录）
-        resetFolderContent(index) {
-          // 获取当前任务的保存路径和任务名称
-          let savePath, taskName;
-
-          if (index === -1) {
-            // 创建任务模态框的情况
-            savePath = this.createTask.taskData.savepath;
-            taskName = this.createTask.taskData.taskname;
-          } else {
-            // 任务列表的情况
-            savePath = this.formData.tasklist[index].savepath;
-            taskName = this.formData.tasklist[index].taskname;
-          }
-
-          if (!savePath) {
-            this.showToast('保存路径为空，无法重置');
+        async resetFolderContent(task) {
+          const params = await this.getTaskDestinationParams(task);
+          if (!params) return;
+          if (params.save_path === '/') {
+            this.showToast('不能重置网盘根目录');
             return;
           }
           
           // 显示确认对话框
-          if (confirm(`确定要重置文件夹「${savePath}」吗？`)) {
+          if (confirm(`确定要重置实际转存目录「${params.save_path}」吗？这会删除目录中的文件和此任务的相关转存记录。`)) {
             // 显示加载状态
             this.modalLoading = true;
             
             // 调用后端API
-            axios.post('/reset_folder', {
-              save_path: savePath,
-              task_name: taskName,
-              account_index: this.fileManager.selectedAccountIndex
-            })
+            return axios.post('/reset_folder', params)
             .then(response => {
               if (response.data.success) {
                 this.showToast(`重置成功：删除了 ${response.data.deleted_files || 0} 个文件，${response.data.deleted_records || 0} 条记录`);
+                void this.refreshTransferDestinations();
                 // 重置成功后，主动热更新最近转存文件与任务元数据，避免等待 SSE 或轮询
                 (async () => {
                   try {
@@ -15291,9 +15456,10 @@ export default {
             const res = await axios.get('/api/calendar/today_updates_local');
             if (res.data && res.data.success) {
               const items = res.data.data && res.data.data.items ? res.data.data.items : [];
-              const byTask = {};
-              const byPath = {};
-              const byShow = {};
+              const byIdentity = Object.create(null);
+              const byTask = Object.create(null);
+              const byPath = Object.create(null);
+              const byShow = Object.create(null);
               const makeKey = (it) => {
                 if (it && it.episode_number != null && it.season_number != null) {
                   const s = String(it.season_number).padStart(2, '0');
@@ -15306,8 +15472,12 @@ export default {
                 return null;
               };
               items.forEach(it => {
-                if (it && it.task_name) byTask[it.task_name] = true;
-                if (it && it.save_path) byPath[this.getTaskSavePath({ save_path: it.save_path })] = true;
+                const name = String(it?.task_name || '').trim();
+                const path = normalizeTaskPath(it?.task_save_path || it?.save_path);
+                const identity = taskIdentity(it, path);
+                if (identity) byIdentity[identity] = true;
+                else if (!name && path) byPath[path] = true;
+                else if (name) byTask[name] = true;
                 const key = makeKey(it);
                 const sname = (it && it.show_name) ? String(it.show_name).trim() : '';
                 if (sname && key) {
@@ -15318,6 +15488,7 @@ export default {
               // 将 Set 序列化为对象数组以便 Vue 响应式
               const byShowObj = {};
               Object.keys(byShow).forEach(k => { byShowObj[k] = Array.from(byShow[k]); });
+              this.calendar.todayUpdatesByTaskIdentity = byIdentity;
               this.calendar.todayUpdatesByTaskName = byTask;
               this.calendar.todayUpdatesByPath = byPath;
               this.calendar.todayUpdatesByShow = byShowObj;
@@ -15372,9 +15543,12 @@ export default {
           try {
             const name = task && (task.task_name || task.taskname);
             if (!name) return false;
-            const path = this.getTaskSavePath(task);
-            if (path && this.calendar.todayUpdatesByPath && this.calendar.todayUpdatesByPath[path]) return true;
-            return !!(this.calendar.todayUpdatesByTaskName && this.calendar.todayUpdatesByTaskName[name]);
+            const path = normalizeTaskPath(task.savepath || task.save_path);
+            if (path) {
+              const identity = taskIdentity(task, path);
+              return !!(this.calendar.todayUpdatesByTaskIdentity?.[identity] || this.calendar.todayUpdatesByPath?.[path]);
+            }
+            return !!this.calendar.todayUpdatesByTaskName?.[name];
           } catch (e) { return false; }
         },
         generateMovieSavePath(template, title, year) {
@@ -15553,6 +15727,7 @@ export default {
             this.createTask.error = '保存路径不能为空';
             return;
           }
+          if (!this.validateDraftTransferClassification()) return;
 
           this.createTask.loading = true;
           this.createTask.error = null;
@@ -15584,7 +15759,7 @@ export default {
           this.snapshotTaskShareResourceIds();
 
           // 保存配置（不显示配置更新消息）
-          axios.post('/update', this.formData)
+          this.postConfigUpdate()
             .then(response => {
               if (response.data.success) {
                 this.configModified = false;
@@ -15625,6 +15800,7 @@ export default {
             this.createTask.error = '保存路径不能为空';
             return;
           }
+          if (!this.validateDraftTransferClassification()) return;
 
           this.createTask.loading = true;
           this.createTask.error = null;
@@ -15662,7 +15838,7 @@ export default {
           }
 
           // 保存配置（不显示配置更新消息）
-          axios.post('/update', this.formData)
+          this.postConfigUpdate()
             .then(response => {
               if (response.data.success) {
                 this.configModified = false;
@@ -15704,6 +15880,7 @@ export default {
             this.createTask.error = '保存路径不能为空';
             return;
           }
+          if (!this.validateDraftTransferClassification()) return;
 
           this.createTask.loading = true;
           this.createTask.error = null;
@@ -15741,7 +15918,7 @@ export default {
           }
 
           // 保存配置
-          axios.post('/update', this.formData)
+          this.postConfigUpdate()
             .then(response => {
               if (response.data.success) {
                 this.configModified = false;
@@ -15785,6 +15962,7 @@ export default {
             this.createTask.error = '保存路径不能为空';
             return;
           }
+          if (!this.validateDraftTransferClassification()) return;
 
           this.createTask.loading = true;
           this.createTask.error = null;
@@ -15816,7 +15994,7 @@ export default {
           this.snapshotTaskShareResourceIds();
 
           // 保存配置（不显示配置更新消息）
-          axios.post('/update', this.formData)
+          this.postConfigUpdate()
             .then(response => {
               if (response.data.success) {
                 this.configModified = false;
@@ -15868,6 +16046,7 @@ export default {
             this.createTask.error = '保存路径不能为空';
             return;
           }
+          if (!this.validateDraftTransferClassification()) return;
 
           this.createTask.loading = true;
           this.createTask.error = null;
@@ -15894,7 +16073,7 @@ export default {
           this.formData.tasklist.push(newTask);
 
           // 保存配置（不显示配置更新消息）
-          axios.post('/update', this.formData)
+          this.postConfigUpdate()
             .then(response => {
               if (response.data.success) {
                 this.configModified = false;
@@ -15937,7 +16116,7 @@ export default {
           // 运行任务的包装函数，支持完成回调
           let body = {};
           if (task_index != null) {
-            const task = { ...this.formData.tasklist[task_index] };
+            const task = taskForWrite(this.formData.tasklist[task_index]);
             delete task.runweek;
             delete task.enddate;
             body = {
@@ -15973,7 +16152,7 @@ export default {
               if (done) {
                 this.modalLoading = false;
                 // 运行后刷新数据
-                this.fetchData();
+                await this.refreshTransferDestinations();
                 // 更新已转存数相关数据（后端已清除缓存，确保获取最新数据）
                 try {
                   await this.loadTaskLatestInfo();
@@ -15992,7 +16171,7 @@ export default {
                   const eventData = line.substring(5).trim();
                   if (eventData === '[DONE]') {
                     this.modalLoading = false;
-                    this.fetchData();
+                    await this.refreshTransferDestinations();
                     // 更新已转存数相关数据（后端已清除缓存，确保获取最新数据）
                     try {
                       await this.loadTaskLatestInfo();

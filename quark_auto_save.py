@@ -18,17 +18,26 @@ import logging
 import requests
 import importlib
 import urllib.parse
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 # 添加数据库导入
 try:
-    from app.sdk.db import RecordDB, CalendarDB, normalize_save_path, save_path_matches
+    from app.sdk.db import (RecordDB, CalendarDB, normalize_save_path,
+                            save_path_matches, record_belongs_to_task_path)
 except ImportError:
     # 如果直接运行脚本，路径可能不同
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
-        from app.sdk.db import RecordDB, CalendarDB, normalize_save_path, save_path_matches
+        from app.sdk.db import (RecordDB, CalendarDB, normalize_save_path,
+                                save_path_matches, record_belongs_to_task_path)
     except ImportError:
         # 定义一个空的RecordDB类，以防止导入失败
         def normalize_save_path(path):
@@ -38,6 +47,11 @@ except ImportError:
             record = normalize_save_path(record_path)
             task = normalize_save_path(task_path)
             return bool(record and task and (record == task or record.startswith(task + '/')))
+
+        def record_belongs_to_task_path(actual, owner, original, same_name_count=1):
+            if owner:
+                return normalize_save_path(owner) == normalize_save_path(original)
+            return save_path_matches(actual, original) if actual else same_name_count == 1
 
         class RecordDB:
             def __init__(self, *args, **kwargs):
@@ -71,6 +85,10 @@ except ImportError:
 
             def close(self):
                 pass
+
+from app.utils.transfer_classification import (
+    normalize_transfer_classification, resolve_transfer_destination,
+)
 
 _SCRIPT_LOGGER = None
 
@@ -1516,7 +1534,7 @@ def backfill_task_metrics_from_dir(task, episode_index):
         if not episode_index:
             return
         task_name = (task or {}).get("taskname") or (task or {}).get("task_name") or ""
-        save_path = (task or {}).get("savepath") or (task or {}).get("save_path") or ""
+        save_path = task_original_save_path(task)
         if not task_name or not save_path:
             return
         cal = task.get("calendar_info") or {}
@@ -1590,6 +1608,32 @@ VERSION = "2.9.0"
 CONFIG_PATH = "quark_config.json"
 COOKIE_PATH = "quark_cookie.txt"
 CONFIG_DATA = {}
+
+
+def task_original_save_path(task):
+    """Path portion of the task key, including when the runner uses a routed copy."""
+    task = task or {}
+    return normalize_save_path(task.get("_task_save_path") or task.get("savepath") or task.get("save_path") or "")
+
+
+def _task_config_key(task):
+    return (
+        str(task.get("taskname") or task.get("task_name") or "").strip(),
+        task_original_save_path(task),
+        str(task.get("shareurl") or "").strip(),
+    )
+
+
+def _task_record_condition(task):
+    name = _task_config_key(task)[0]
+    same_name_count = sum(
+        _task_config_key(item)[0] == name for item in (CONFIG_DATA.get("tasklist") or [])
+        if isinstance(item, dict)
+    ) or 1
+    path = task_original_save_path(task)
+    return lambda actual, owner: record_belongs_to_task_path(actual, owner, path, same_name_count)
+
+
 LOG_LIST = []
 NOTIFYS = []
 
@@ -1823,7 +1867,7 @@ def _begin_task_run(task):
     _finish_task_run()
     _TASK_ERROR_STATE.update({
         "taskname": str((task or {}).get("taskname") or (task or {}).get("task_name") or "").strip(),
-        "save_path": (task or {}).get("savepath") or (task or {}).get("save_path") or "",
+        "save_path": task_original_save_path(task),
         "attempted": False,
         "failed": False,
         "message": "",
@@ -2229,7 +2273,7 @@ def get_task_transfer_completion(task, account=None):
             try:
                 cal_db = CalendarDB()
                 task_name = task.get("taskname") or task.get("task_name") or ""
-                save_path = normalize_save_path(task.get("savepath") or task.get("save_path") or "")
+                save_path = task_original_save_path(task)
                 metrics = cal_db.get_task_metrics(task_name, save_path) if task_name else None
                 if metrics:
                     info["has_metrics"] = True
@@ -2249,7 +2293,7 @@ def get_task_transfer_completion(task, account=None):
         task_name = task.get("taskname") or task.get("task_name") or ""
         if not task_name:
             return info
-        save_path = normalize_save_path(task.get("savepath") or task.get("save_path") or "")
+        save_path = task_original_save_path(task)
         metrics = cal_db.get_task_metrics(task_name, save_path)
         if not metrics:
             return info
@@ -2275,8 +2319,7 @@ def is_task_transfer_complete(task, account=None):
 
 
 class Config:
-    # 同一进程内配置读写互斥锁（跨进程竞争由原子写入兜底）
-    _lock = threading.Lock()
+    _lock = threading.RLock()
 
     # 下载配置
     def download_file(url, save_path):
@@ -2305,23 +2348,40 @@ class Config:
                     continue
             raise
 
-    # 将数据写入 JSON 文件（原子写入：写同目录临时文件后整体替换，杜绝半截/空文件）
-    def write_json(config_path, data):
+    @staticmethod
+    @contextmanager
+    def locked_file(config_path):
+        """Serialize JSON commits and read-modify-write operations across processes."""
         with Config._lock:
-            fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(config_path)),
-                                            prefix=".quark_cfg_", suffix=".tmp")
+            if fcntl is None:
+                yield
+                return
+            lock_path = os.path.realpath(config_path) + ".lock"
+            with open(lock_path, "a", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                yield
+
+    # 写同目录临时文件后原子替换。调用方可以在同一把锁内读取并合并最新配置。
+    def write_json(config_path, data):
+        with Config.locked_file(config_path):
+            Config._replace_json(config_path, data)
+
+    @staticmethod
+    def _replace_json(config_path, data):
+        fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(config_path)),
+                                        prefix=".quark_cfg_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, sort_keys=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, config_path)
+        except Exception:
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, sort_keys=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, config_path)
-            except Exception:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     # 读取CK
     def get_cookies(cookie_val):
@@ -2730,7 +2790,7 @@ class Quark:
             summary["share_all_file_num"] = int(all_file_num)
         return summary or None
 
-    def get_fids(self, file_paths):
+    def get_fids(self, file_paths, *, strict=False):
         fids = []
         while True:
             url = f"{self.BASE_URL}/1/clouddrive/file/info/path_list"
@@ -2743,6 +2803,8 @@ class Quark:
                 fids += response["data"]
                 file_paths = file_paths[50:]
             else:
+                if strict:
+                    raise RuntimeError(response.get("message") or "获取目录 ID 失败")
                 print(f"获取目录ID: 失败, {response['message']}")
                 break
             if len(file_paths) == 0:
@@ -3618,7 +3680,8 @@ class Quark:
                 resolution=resolution,
                 file_id=file_id,
                 file_type=file_type,
-                save_path=save_path
+                save_path=save_path,
+                task_save_path=task_original_save_path(task),
             )
             # 调用后端接口触发该任务的指标实时同步（进度热更新）
             # 修复：不再写死端口 9898，而是优先使用与 Flask 相同的 PORT 环境变量，
@@ -3632,7 +3695,7 @@ class Quark:
                         f"{base_url}/api/calendar/metrics/sync_task",
                         json={
                             "task_name": _tname,
-                            "save_path": normalize_save_path(task.get("savepath") or task.get("save_path") or ""),
+                            "save_path": task_original_save_path(task),
                         },
                         timeout=1
                     )
@@ -3699,7 +3762,9 @@ class Quark:
                 original_name=original_name,
                 renamed_to=renamed_to,
                 task_name=task_name,
-                save_path=save_path
+                save_path=save_path,
+                task_save_path=task_original_save_path(task),
+                match_save_path=save_path,
             )
             
             # 关闭数据库连接
@@ -3889,81 +3954,44 @@ class Quark:
             return {}
     
     def check_file_exists_in_records(self, file_id, task=None):
-        """检查文件ID是否存在于转存记录中
-        
-        Args:
-            file_id: 要检查的文件ID
-            task: 可选的任务信息，用于进一步筛选
-            
-        Returns:
-            bool: 文件是否已存在于记录中
-        """
         if not file_id:
             return False
-            
         try:
-            # 初始化数据库
-            db = RecordDB()
-            
-            # 构建查询条件
-            conditions = ["file_id = ?"]
-            params = [file_id]
-            
-            # 如果提供了任务信息，添加任务名称条件
-            if task and task.get("taskname"):
-                conditions.append("task_name = ?")
-                params.append(task.get("taskname"))
-            
-            # 构建WHERE子句
-            where_clause = " AND ".join(conditions)
-            
-            # 查询是否存在匹配的记录
-            cursor = db.conn.cursor()
-            query = f"SELECT COUNT(*) FROM transfer_records WHERE {where_clause}"
-            cursor.execute(query, params)
-            count = cursor.fetchone()[0]
-            
-            # 关闭数据库连接
-            db.close()
-            
-            return count > 0
-        except Exception as e:
-            print(f"检查文件记录时出错: {e}")
+            return self._has_owned_transfer_record(task, file_id=file_id)
+        except Exception as exc:
+            print(f"检查文件记录时出错: {exc}")
             return False
+
+    def _has_owned_transfer_record(self, task, file_id=None):
+        conditions, params = [], []
+        if task:
+            conditions.append("task_name = ?")
+            params.append(_task_config_key(task)[0])
+        if file_id:
+            conditions.append("file_id = ?")
+            params.append(file_id)
+        db = RecordDB()
+        try:
+            cursor = db.conn.execute(
+                "SELECT save_path, task_save_path FROM transfer_records WHERE " + " AND ".join(conditions), params
+            )
+            if not task:
+                return cursor.fetchone() is not None
+            belongs = _task_record_condition(task)
+            return any(belongs(actual, owner) for actual, owner in cursor)
+        finally:
+            db.close()
 
     def has_transfer_records(self, task):
-        """判断任务是否已有转存记录。
-
-        电影只有 1 个媒体文件，一旦有转存记录即代表转存完成，
-        后续无需再检测分享链接有效性（不追更）。
-        """
-        task_name = task.get("taskname") or task.get("task_name") or ""
-        if not task_name:
+        """判断本任务是否已有记录（用于电影完成度与历史保护）。"""
+        if not _task_config_key(task)[0]:
             return False
         try:
-            db = RecordDB()
-            cursor = db.conn.cursor()
-            save_path = normalize_save_path(task.get("savepath") or task.get("save_path") or "")
-            if save_path:
-                cursor.execute(
-                    "SELECT save_path FROM transfer_records WHERE task_name = ?",
-                    (task_name,),
-                )
-                count = sum(
-                    1 for (record_path,) in (cursor.fetchall() or [])
-                    if save_path_matches(record_path, save_path)
-                )
-            else:
-                cursor.execute(
-                    "SELECT COUNT(*) FROM transfer_records WHERE task_name = ?",
-                    (task_name,),
-                )
-                count = cursor.fetchone()[0] or 0
-            db.close()
-            return count > 0
-        except Exception as e:
-            print(f"检查转存记录时出错: {e}")
+            return self._has_owned_transfer_record(task)
+        except Exception as exc:
+            print(f"检查转存记录时出错: {exc}")
             return False
+
 
     def do_save_task(self, task):
         # 每轮任务重置：更新目录下「转存轮询仅提示一次」（实例级，子任务 copy 不影响）
@@ -6408,14 +6436,132 @@ def do_sign(account):
     print()
 
 
-def do_save(account, tasklist=[], ignore_execution_rules=False):
+def _configured_source(config, task):
+    key = _task_config_key(task)
+    return next((item for item in (config.get("tasklist") or [])
+                 if isinstance(item, dict) and _task_config_key(item) == key), None)
+
+
+def _routing_inputs(config, task):
+    fields = ("transfer_classification", "calendar_info", "content_type", "media_type", "match", "show_name", "year")
+    return config.get("task_settings"), config.get("tmdb_api_key"), tuple(task.get(field) for field in fields)
+
+
+def _original_has_contents(account, original, root):
+    if original == "/":
+        fid = "0"
+    else:
+        matches = account.get_fids([original], strict=True)
+        fid = next((item["fid"] for item in matches
+                    if normalize_save_path(item.get("file_path")) == original), None)
+    if not fid:
+        return False
+    files = account.ls_dir(fid)
+    if not isinstance(files, list):
+        raise RuntimeError("无法确认原目录已有文件")
+    if original == root:
+        # 通用根里的子目录通常属于其他任务。仅保护直接存放的旧文件。
+        return any(not item.get("dir") for item in files)
+    return bool(files)
+
+
+def _resolve_task_destination(account, task, source, config_path, tmdb_services):
+    original = task_original_save_path(task)
+    if not original or source is None:
+        return {"effective_save_path": original, "reason": "fixed"}
+
+    name = _task_config_key(source)[0]
+    db = RecordDB()
+    try:
+        for _ in range(3):
+            config = Config.read_json(config_path) if config_path else CONFIG_DATA
+            current = _configured_source(config, source)
+            if current is None:
+                raise RuntimeError("任务已变更，请按最新任务配置重新执行")
+            pinned = db.get_task_destination(name, original)
+            if pinned:
+                return pinned
+
+            settings = config.get("task_settings") or {}
+            classification = normalize_transfer_classification(settings.get("transfer_classification"))
+            key = str(config.get("tmdb_api_key") or "").strip()
+            service = None
+            if classification["enabled"] and classification["rules"] and key:
+                if key not in tmdb_services:
+                    from app.sdk.tmdb_service import TMDBService
+
+                    tmdb_services[key] = TMDBService(api_key=key)
+                service = tmdb_services[key]
+            decision = resolve_transfer_destination(current, settings, service, classification=classification)
+            decision["effective_save_path"] = normalize_save_path(decision["effective_save_path"])
+            if decision["effective_save_path"] != original:
+                if account._has_owned_transfer_record(current):
+                    reason = "existing_records"
+                elif _original_has_contents(account, original, decision.get("root")):
+                    reason = "existing_content"
+                else:
+                    reason = ""
+                if reason:
+                    decision = {"effective_save_path": original, "reason": reason}
+
+            # 元数据和网盘查询不占用配置锁。确认规则、绑定和任务仍有效后再固定目录。
+            if config_path:
+                with Config.locked_file(config_path):
+                    latest_config = Config.read_json(config_path)
+                    latest = _configured_source(latest_config, source)
+                    if latest is None:
+                        raise RuntimeError("任务已变更，请按最新任务配置重新执行")
+                    if _routing_inputs(latest_config, latest) != _routing_inputs(config, current):
+                        continue
+                    return _pin_destination(db, name, original, decision)
+            return _pin_destination(db, name, original, decision)
+    finally:
+        db.close()
+    raise RuntimeError("分类配置正在修改，请稍后重新执行任务")
+
+
+def _pin_destination(db, name, original, decision):
+    if decision["reason"] in ("disabled", "fixed"):
+        return db.get_task_destination(name, original) or decision
+    return db.pin_task_destination(
+        name, original, decision["effective_save_path"], rule_id=decision.get("rule_id") or "",
+        rule_name=decision.get("rule_name") or "", reason=decision["reason"],
+    )
+
+
+def _ensure_task_directory(account, path):
+    if not path:
+        raise RuntimeError("保存路径为空")
+    if path == "/":
+        account.savepath_fid[path] = "0"
+        return
+    if account.savepath_fid.get(path):
+        return
+
+    def find_existing():
+        return next((item["fid"] for item in account.get_fids([path], strict=True)
+                     if normalize_save_path(item.get("file_path")) == path), None)
+
+    fid = find_existing()
+    if not fid:
+        result = account.mkdir(path)
+        if result.get("code") == 0:
+            fid = (result.get("data") or {}).get("fid")
+        else:
+            fid = find_existing()  # 另一个运行可能刚建好同一目录。
+        if not fid:
+            raise RuntimeError(result.get("message") or "无法创建保存目录")
+    account.savepath_fid[path] = fid
+
+
+def do_save(account, tasklist=None, ignore_execution_rules=False, *, config_path=None, runtime_updates=None):
+    tasklist = tasklist or []
+    tmdb_services = {}
     print("🧩 载入插件")
     plugins, CONFIG_DATA["plugins"], task_plugins_config = Config.load_plugins(
         CONFIG_DATA.get("plugins", {})
     )
     print(f"转存账号: {account.nickname}")
-    # 获取全部保存目录fid
-    account.update_savepath_fid(tasklist)
     
     def is_time(task):
         # 若为手动单任务运行并明确要求忽略执行周期/进度限制，则始终执行
@@ -6456,7 +6602,14 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
         return True
 
     # 执行任务
-    for index, task in enumerate(tasklist):
+    for index, submitted_task in enumerate(tasklist):
+        task = deepcopy(submitted_task)
+        task.pop("_task_save_path", None)
+        source = _configured_source(CONFIG_DATA, task)
+        if source is not None:
+            for status_key in ("shareurl_ban", "last_run_time"):
+                if status_key in source:
+                    task[status_key] = source[status_key]
         # 任务错误登记光标：上一个任务成功则清掉它的历史错误，本任务失败会写回
         _begin_task_run(task)
         # 检查环境变量获取真实的任务索引（用于显示）
@@ -6517,7 +6670,7 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
                 if task_name:
                     metrics = cal_db.get_task_metrics(
                         task_name,
-                        normalize_save_path(task.get("savepath") or task.get("save_path") or ""),
+                        task_original_save_path(task),
                     )
                     if metrics and metrics.get("progress_pct") is not None:
                         # 有任务进度数据，显示自动模式
@@ -6612,8 +6765,25 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
             # 不在开跑前预清：本轮若再次失败会覆盖同一行，若跑通由 _finish_task_run
             # 收尾清除；预清只会让页面数字抖动一下（先归零再回弹）。
             _mark_task_attempted()
+            try:
+                decision = _resolve_task_destination(account, task, source, config_path, tmdb_services)
+                actual_path = decision["effective_save_path"]
+                _ensure_task_directory(account, actual_path)
+            except Exception as exc:
+                message = f"确定转存目录失败: {exc}"
+                print(f"❌ {message}")
+                _mark_task_failed(message)
+                continue
+            task["_task_save_path"] = task_original_save_path(task)
+            task["savepath"] = actual_path
+            if decision["reason"] not in ("disabled", "fixed"):
+                classification_label = decision.get("rule_name") or decision["reason"]
+                print(f"实际转存目录: {actual_path}（{classification_label}）")
             # 执行保存任务
             is_new_tree = account.do_save_task(task)
+            if source is not None and runtime_updates is not None and "shareurl_ban" in task:
+                if task["shareurl_ban"] != source.get("shareurl_ban"):
+                    runtime_updates.setdefault(_task_config_key(source), {})["shareurl_ban"] = task["shareurl_ban"]
             
             # 检查是否需要清除重复的通知
             # 由于在修改顺序，现在不需要特殊处理通知
@@ -7765,6 +7935,8 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
                 
                 # 记录本次执行时间
                 task["last_run_time"] = int(time.time())
+                if source is not None and runtime_updates is not None:
+                    runtime_updates.setdefault(_task_config_key(source), {})["last_run_time"] = task["last_run_time"]
                 
                 # 显示文件树规则:
                 # 1. 只有根目录有更新：只显示根目录
@@ -8322,6 +8494,24 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
     print()
 
 
+def _merge_run_state(config_path, task_updates, plugins):
+    with Config.locked_file(config_path):
+        latest = Config.read_json(config_path)
+        Config.breaking_change_update(latest)
+        if not latest.get("magic_regex"):
+            latest["magic_regex"] = MAGIC_REGEX
+        if plugins:
+            for name, defaults in plugins.items():
+                latest.setdefault("plugins", {}).setdefault(name, defaults)
+        for task in latest.get("tasklist") or []:
+            fields = task_updates.get(_task_config_key(task)) or {}
+            if "shareurl_ban" in fields:
+                task["shareurl_ban"] = fields["shareurl_ban"]
+            if fields.get("last_run_time", 0) > (task.get("last_run_time") or 0):
+                task["last_run_time"] = fields["last_run_time"]
+        Config._replace_json(config_path, latest)
+
+
 def main():
     global CONFIG_DATA
     _setup_script_logging()
@@ -8394,6 +8584,7 @@ def main():
             do_sign(account)
     print()
     # 转存
+    runtime_updates = {}
     if accounts[0].is_active and cookie_form_file:
         print("===============转存任务===============")
         # 任务列表
@@ -8401,7 +8592,8 @@ def main():
             # 若通过环境变量传入任务列表，视为手动运行，可由外层控制是否忽略执行周期/进度限制
             ignore_execution_rules = os.environ.get("IGNORE_EXECUTION_RULES", "").lower() in ["1", "true", "yes"]
             try:
-                do_save(accounts[0], tasklist_from_env, ignore_execution_rules=ignore_execution_rules)
+                do_save(accounts[0], tasklist_from_env, ignore_execution_rules=ignore_execution_rules,
+                        config_path=config_path, runtime_updates=runtime_updates)
             except Exception as e:
                 # 任务循环里抛出的意外异常：把当前任务记成出错，避免页面毫无提示
                 _mark_task_failed(f"执行异常: {e}")
@@ -8410,7 +8602,8 @@ def main():
         else:
             # 定时任务或命令行全量运行，始终遵循执行周期/进度规则
             try:
-                do_save(accounts[0], CONFIG_DATA.get("tasklist", []), ignore_execution_rules=False)
+                do_save(accounts[0], CONFIG_DATA.get("tasklist", []),
+                        config_path=config_path, runtime_updates=runtime_updates)
             except Exception as e:
                 _mark_task_failed(f"执行异常: {e}")
                 _finish_task_run()
@@ -8462,7 +8655,7 @@ def main():
         print()
     if cookie_form_file:
         # 更新配置
-        Config.write_json(config_path, CONFIG_DATA)
+        _merge_run_state(config_path, runtime_updates, CONFIG_DATA.get("plugins"))
 
     print("===============程序结束===============")
     duration = datetime.now() - start_time

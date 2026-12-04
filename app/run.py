@@ -66,6 +66,9 @@ from sdk.douban_service import douban_service, DoubanService
 
 # 导入追剧日历相关模块
 from utils.task_extractor import TaskExtractor
+from utils.transfer_classification import (
+    normalize_task_classification, normalize_transfer_classification,
+)
 from utils.season_match import (
     binding_sync_should_overwrite_season,
     choose_match_season,
@@ -92,7 +95,7 @@ from sdk.tmdb_service import TMDBService
 from sdk.trakt_service import TraktService
 from sdk.emby_service import EmbyService
 from sdk.db import CalendarDB, compute_calendar_refresh_schedule
-from sdk.db import RecordDB, normalize_save_path, save_path_matches
+from sdk.db import RecordDB, normalize_save_path, save_path_matches, record_belongs_to_task_path
 
 
 def get_cloud_unarchive_timeout_seconds():
@@ -366,13 +369,116 @@ def _normalize_stored_show_status(raw_status):
 def _task_name(task):
     if not isinstance(task, dict):
         return ''
-    return str(task.get('task_name') or task.get('taskname') or '').strip()
+    return str(task.get('taskname') or task.get('task_name') or '').strip()
 
 
 def _task_save_path(task):
     if not isinstance(task, dict):
         return ''
-    return normalize_save_path(task.get('save_path') or task.get('savepath') or '')
+    return normalize_save_path(task.get('savepath') or task.get('save_path') or '')
+
+
+def _task_path_key(task):
+    return _task_name(task), _task_save_path(task)
+
+
+def _transfer_destination_for_display(task, settings, destinations):
+    path = _task_save_path(task)
+    if not path:
+        return None
+    pinned = destinations.get(_task_path_key(task))
+    if pinned:
+        return {key: pinned.get(key) for key in ("effective_save_path", "rule_id", "rule_name", "reason")}
+    task_mode = (task.get("transfer_classification") or {}).get("mode") if isinstance(task.get("transfer_classification"), dict) else None
+    if task_mode == "fixed":
+        return {"effective_save_path": path, "reason": "fixed"}
+    if not settings["transfer_classification"]["enabled"]:
+        return {"effective_save_path": path, "reason": "disabled"}
+    return None
+
+
+def _attach_transfer_destinations(config):
+    settings = config["task_settings"]
+    try:
+        rdb = RecordDB()
+        try:
+            destinations = rdb.get_task_destinations()
+        finally:
+            rdb.close()
+    except Exception:
+        logging.exception("读取任务实际目录失败")
+        return
+    for task in config.get("tasklist") or []:
+        if not isinstance(task, dict):
+            continue
+        task.pop("transfer_destination", None)
+        destination = _transfer_destination_for_display(task, settings, destinations)
+        if destination:
+            task["transfer_destination"] = destination
+
+
+def _validated_destination_request(params, *, child_path=None):
+    """Validate task-scoped operations against the server's current physical destination."""
+    name = str(params.get("task_name") or "").strip()
+    original = normalize_save_path(params.get("task_save_path"))
+    if not name and not original:
+        return None
+    if not name or not original:
+        raise ValueError("缺少任务路径信息")
+    if str(params.get("account_index") or "0") != "0":
+        raise ValueError("任务目录属于转存账号")
+    tasks = (config_data or {}).get("tasklist") or []
+    task = next((t for t in tasks if _task_path_key(t) == (name, original)), None)
+    if task is None:
+        raise ValueError("任务已变更，请重新打开任务")
+    settings = (config_data or {}).get("task_settings") or {}
+    settings = {**settings, "transfer_classification": normalize_transfer_classification(settings.get("transfer_classification"))}
+    rdb = RecordDB()
+    try:
+        pinned = rdb.get_task_destination(name, original)
+    finally:
+        rdb.close()
+    destination = _transfer_destination_for_display(task, settings, {(name, original): pinned})
+    if not destination:
+        raise ValueError("任务的实际目录还未确定")
+    path = destination["effective_save_path"]
+    if path != normalize_save_path(params.get("save_path")):
+        raise ValueError("任务的实际目录已变更，请重新打开任务")
+    if child_path is not None:
+        child = normalize_save_path(child_path)
+        if set(child.split("/")) & {".", ".."} or not save_path_matches(child, path):
+            raise ValueError("浏览路径不在任务的实际目录下")
+    return name, original, path
+
+
+def _directory_fid(account, path):
+    if path == "/":
+        return "0"
+    items = account.get_fids([path], strict=True)
+    return next((item["fid"] for item in items if normalize_save_path(item.get("file_path")) == path), None)
+
+
+def _sync_transfer_task_keys(old_tasks, new_tasks):
+    """Preserve routing on a task rename, and retire keys of deleted tasks."""
+    old = {_task_path_key(task): task for task in old_tasks if _task_save_path(task)}
+    new = {_task_path_key(task): task for task in new_tasks if _task_save_path(task)}
+    removed = old.keys() - new.keys()
+    if not removed:
+        return
+    added = new.keys() - old.keys()
+    rdb = RecordDB()
+    try:
+        for name, path in removed:
+            share = old[(name, path)].get("shareurl")
+            rename_keys = [key for key in added if key[1] == path and share and new[key].get("shareurl") == share]
+            siblings = [key for key in removed if key[1] == path and old[key].get("shareurl") == share]
+            if len(rename_keys) == 1 and len(siblings) == 1:
+                rdb.rename_task_destination(name, rename_keys[0][0], path)
+            elif not any(task.get("shareurl") == share and share and key[0] == name for key, task in new.items()):
+                # 改保存路径使用新的任务键。保留原路径的快照，以便改回时能续传。
+                rdb.delete_task_destination(name, path)
+    finally:
+        rdb.close()
 
 
 def _purge_task_state_safe(task_name, save_path=None, remaining_tasks=None):
@@ -404,9 +510,11 @@ def _purge_task_state_safe(task_name, save_path=None, remaining_tasks=None):
                     return
                 cal_db.delete_task_state(name, save_path=path)
                 rdb.delete_records_by_task(name, save_path=path)
+                rdb.delete_task_destination(name, path)
             else:
                 cal_db.delete_task_state(name, save_path=None)
                 rdb.delete_records_by_task(name, save_path=None)
+                rdb.delete_task_destination(name)
         except Exception:
             pass
         finally:
@@ -487,15 +595,19 @@ def _sweep_orphan_task_data(reason='startup'):
         logging.warning(f"孤儿数据清扫异常（{reason}）: {e}")
 
 
-def _record_belongs_to_task(record_path, task, same_name_count=1):
-    """按任务保存目录归属转存记录；没有路径的旧记录仅在任务名唯一时回退。"""
-    task_path = _task_save_path(task)
-    record_path = normalize_save_path(record_path)
-    if record_path and task_path:
-        return save_path_matches(record_path, task_path)
-    if not record_path:
-        return same_name_count == 1
-    return False
+def _record_belongs_to_task(record_path, task, same_name_count=1, owner_path=None):
+    return record_belongs_to_task_path(record_path, owner_path, _task_save_path(task), same_name_count)
+
+
+def _task_for_transfer_record(name, actual_path, owner_path, tasks):
+    candidates = [task for task in tasks if _task_name(task) == name]
+    matches = [_task_save_path(task) for task in candidates
+               if _record_belongs_to_task(actual_path, task, len(candidates), owner_path=owner_path)]
+    if not matches:
+        return None
+    # Prefer the most specific directory for older records with no explicit owner.
+    path = max(matches, key=len)
+    return next(task for task in candidates if _task_save_path(task) == path)
 
 
 def _latest_transfer_for_task(cursor, task, same_name_count=1):
@@ -505,14 +617,14 @@ def _latest_transfer_for_task(cursor, task, same_name_count=1):
         return None, None
     cursor.execute(
         """
-        SELECT renamed_to, original_name, transfer_time, modify_date, save_path
+        SELECT renamed_to, original_name, transfer_time, modify_date, save_path, task_save_path
         FROM transfer_records
         WHERE task_name = ? AND task_name NOT IN ('rename', 'undo_rename')
         ORDER BY transfer_time DESC, id DESC
         """,
         (name,),
     )
-    rows = [row for row in (cursor.fetchall() or []) if _record_belongs_to_task(row[4], task, same_name_count)]
+    rows = [row for row in (cursor.fetchall() or []) if _record_belongs_to_task(row[4], task, same_name_count, owner_path=row[5])]
     if not rows:
         return None, None
     latest_time = rows[0][2]
@@ -1346,6 +1458,8 @@ def register_metrics_sync_routes(app):
                 ),
                 None,
             )
+            if save_path and target is None:
+                return jsonify({"success": False, "message": "任务路径已变更"})
             ok = recompute_task_metrics_and_notify(target or task_name)
             return jsonify({'success': bool(ok)})
         except Exception as e:
@@ -3899,6 +4013,7 @@ def get_data():
         Config.write_json(CONFIG_PATH, data)
         global config_data
         config_data = data
+        data = {**data, "tasklist": [dict(task) for task in data.get("tasklist") or []]}
     if _tasklist_needs_share_author_migration(data):
         start_share_author_metadata_migration_background()
 
@@ -3909,6 +4024,8 @@ def get_data():
     }
     data["api_token"] = get_login_token()
     data["task_plugins_config_default"] = task_plugins_config_default
+    task_settings["transfer_classification"] = normalize_transfer_classification(task_settings.get("transfer_classification"))
+    _attach_transfer_destinations(data)
     return jsonify({"success": True, "data": data})
 
 
@@ -4002,16 +4119,43 @@ def update():
     global config_data
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "message": "配置格式无效"}), 400
+    old_tasks = list(config_data.get("tasklist") or [])
+    try:
+        if "task_settings" in payload:
+            settings = payload["task_settings"]
+            if not isinstance(settings, dict):
+                raise ValueError("任务设置格式无效")
+            prior = (config_data.get("task_settings") or {}).get("transfer_classification")
+            if "transfer_classification" in settings:
+                settings["transfer_classification"] = normalize_transfer_classification(settings["transfer_classification"], strict=True)
+            elif prior is not None:
+                settings["transfer_classification"] = prior
+        if "tasklist" in payload:
+            tasks = payload["tasklist"]
+            if not isinstance(tasks, list) or any(not isinstance(task, dict) for task in tasks):
+                raise ValueError("任务列表格式无效")
+            previous = {_task_path_key(task): task for task in old_tasks}
+            for task in tasks:
+                task.pop("transfer_destination", None)
+                task.pop("_task_save_path", None)
+                prior = previous.get(_task_path_key(task), {}).get("transfer_classification")
+                if "transfer_classification" in task:
+                    task["transfer_classification"] = normalize_task_classification(
+                        task["transfer_classification"], _task_save_path(task), strict=True,
+                    )
+                elif prior is not None:
+                    task["transfer_classification"] = prior
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
     # 只比较"客户端提交的任务数据"：只有用户真的改了任务才清缓存，
     # 服务端补元数据造成的差异不会误判（否则每次保存前端刷新都会走冷启动）
     global _LAST_SAVED_TASKLIST_SIGNATURE
-    try:
-        _incoming_tasks = request.json.get("tasklist")
-    except Exception:
-        _incoming_tasks = None
+    _incoming_tasks = payload.get("tasklist")
     incoming_tasklist_signature = _tasklist_signature(_incoming_tasks) if _incoming_tasks is not None else None
     # 保存前先记录旧任务名与其 tmdb 绑定，用于自动清理
-    old_tasks = config_data.get("tasklist", [])
     old_task_map = {}
     for t in old_tasks:
         name = t.get("taskname") or t.get("task_name") or ""
@@ -4023,6 +4167,7 @@ def update():
                 "save_path": t.get("savepath") or t.get("save_path") or "",
                 # 记下旧链接：保存时换了链接说明用户自己修了失效/出错的分享
                 "shareurl": (t.get("shareurl") or "").strip(),
+                "shareurl_ban": t.get("shareurl_ban"),
             }
     
     # 记录旧的海报语言设置
@@ -4038,7 +4183,7 @@ def update():
     except Exception:
         old_trakt_client_id = ''
     dont_save_keys = ["task_plugins_config_default", "api_token"]
-    for key, value in request.json.items():
+    for key, value in payload.items():
         if key not in dont_save_keys:
             if key == "webui":
                 # 更新 webui 凭据（禁止保存空用户名或密码）
@@ -4293,7 +4438,6 @@ def update():
     # 换链修复的自动重跑必须等配置落盘、reload_tasks 之后才启动，
     # 否则子进程读到的是旧链接（下面 reload_tasks 成功分支里统一触发）。
 
-    threading.Thread(target=_post_update_tasks, args=(old_task_map, prev_tmdb, new_tmdb, old_poster_language, old_aired_refresh_time, old_trakt_client_id, new_trakt_client_id), daemon=True).start()
     
     # 确保性能配置包含秒级字段
     if not isinstance(config_data.get('performance'), dict):
@@ -4311,7 +4455,28 @@ def update():
         config_data['performance'].setdefault('backup_enabled', True)
         config_data['performance'].setdefault('backup_max_count', 4)
         config_data['performance'].setdefault('emby_library_refresh_interval_seconds', DEFAULT_EMBY_REFRESH_SECONDS)
-    Config.write_json(CONFIG_PATH, config_data)
+    with Config.locked_file(CONFIG_PATH):
+        try:
+            on_disk = Config.read_json(CONFIG_PATH)
+        except FileNotFoundError:
+            on_disk = {}
+        current_tasks = {_task_path_key(task): task for task in on_disk.get("tasklist") or []}
+        for task in config_data.get("tasklist") or []:
+            current = current_tasks.get(_task_path_key(task))
+            if current is None:
+                continue
+            if str(task.get("shareurl") or "").strip() == str(current.get("shareurl") or "").strip():
+                for field in ("shareurl_ban", "last_run_time"):
+                    if field in current:
+                        task[field] = current[field]
+            else:
+                task.pop("shareurl_ban", None)
+        Config._replace_json(CONFIG_PATH, config_data)
+        try:
+            _sync_transfer_task_keys(old_tasks, config_data.get("tasklist") or [])
+        except Exception:
+            logging.exception("同步任务实际目录状态失败")
+    threading.Thread(target=_post_update_tasks, args=(old_task_map, prev_tmdb, new_tmdb, old_poster_language, old_aired_refresh_time, old_trakt_client_id, new_trakt_client_id), daemon=True).start()
     # 更新session token，确保当前会话在用户名密码更改后仍然有效
     session["token"] = get_login_token()
     # 重新加载任务
@@ -6237,9 +6402,16 @@ def get_savepath_detail():
     if account_index < 0 or account_index >= len(config_data["cookie"]):
         return jsonify({"success": False, "message": "账号索引无效"})
 
+    path = request.args.get("path") or ""
+    try:
+        scoped = _validated_destination_request(request.args, child_path=path)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)})
     account = Quark(config_data["cookie"][account_index], account_index)
     paths = []
-    if path := request.args.get("path"):
+    if path:
+        if scoped:
+            path = normalize_save_path(path)
         if path == "/":
             fid = 0
         else:
@@ -6251,14 +6423,12 @@ def get_savepath_detail():
             for dir_name in dir_names:
                 current_path += "/" + dir_name
                 path_fids.append(current_path)
-            if get_fids := account.get_fids(path_fids):
-                fid = get_fids[-1]["fid"]
-                paths = [
-                    {"fid": get_fid["fid"], "name": dir_name}
-                    for get_fid, dir_name in zip(get_fids, dir_names)
-                ]
-            else:
-                return jsonify({"success": False, "data": {"error": "获取fid失败"}})
+            by_path = {normalize_save_path(item.get("file_path")): item["fid"] for item in account.get_fids(path_fids)}
+            fid = by_path.get(path_fids[-1])
+            if not fid:
+                return jsonify({"success": False, "data": {"error": "保存目录尚未创建"}})
+            paths = [{"fid": by_path[item], "name": name}
+                     for item, name in zip(path_fids, dir_names) if item in by_path]
     else:
         fid = request.args.get("fid", "0")
         # 仅传 fid 时也拉取完整路径，供面包屑显示
@@ -6561,6 +6731,15 @@ def add_task():
                 ),
                 400,
             )
+    request_data.pop("transfer_destination", None)
+    request_data.pop("_task_save_path", None)
+    try:
+        request_data["transfer_classification"] = normalize_task_classification(
+            request_data.get("transfer_classification", {"mode": "fixed"}),
+            request_data["savepath"], strict=True,
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "code": 2, "message": str(exc)}), 400
     # 添加任务
     config_data["tasklist"].append(request_data)
     Config.write_json(CONFIG_PATH, config_data)
@@ -7384,6 +7563,29 @@ def get_history_records():
     return jsonify({"success": True, "data": result})
 
 
+def _delete_transfer_records(ids):
+    db = RecordDB()
+    deleted = 0
+    affected = {}
+    tasks = config_data.get("tasklist") or []
+    try:
+        for record_id in ids:
+            record = db.get_record_by_id(record_id)
+            if not record or not db.delete_record(record_id):
+                continue
+            deleted += 1
+            task = _task_for_transfer_record(record["task_name"], record["save_path"], record.get("task_save_path"), tasks)
+            if task:
+                affected[_task_path_key(task)] = task
+    finally:
+        db.close()
+    for task in affected.values():
+        recompute_task_metrics_and_notify(task)
+    if deleted:
+        notify_calendar_changed("delete_records")
+    return deleted
+
+
 # 删除转存记录
 @app.route("/delete_history_records", methods=["POST"])
 def delete_history_records():
@@ -7396,33 +7598,7 @@ def delete_history_records():
     if not record_ids:
         return jsonify({"success": False, "message": "未提供要删除的记录ID"})
     
-    # 初始化数据库
-    db = RecordDB()
-    
-    # 删除记录
-    deleted_count = 0
-    for record_id in record_ids:
-        deleted_count += db.delete_record(record_id)
-
-    # 热更新：按记录 id 反查任务名并重算进度
-    try:
-        if deleted_count > 0:
-            cursor = db.conn.cursor()
-            placeholders = ','.join(['?'] * len(record_ids)) if record_ids else ''
-            if placeholders:
-                cursor.execute(f"SELECT DISTINCT task_name FROM transfer_records WHERE id IN ({placeholders})", record_ids)
-                task_names = [row[0] for row in (cursor.fetchall() or []) if row and row[0]]
-                for tn in task_names:
-                    recompute_task_metrics_and_notify(tn)
-    except Exception:
-        pass
-
-    # 广播通知：有记录被删除，触发前端刷新任务/日历
-    try:
-        if deleted_count > 0:
-            notify_calendar_changed('delete_records')
-    except Exception:
-        pass
+    deleted_count = _delete_transfer_records(record_ids)
 
     return jsonify({
         "success": True,
@@ -7446,6 +7622,8 @@ def get_task_latest_info():
         task_latest_files = {}         # 唯一任务名的兼容映射
         task_latest_records_by_path = {}
         task_latest_files_by_path = {}
+        latest_records_by_task = {}
+        latest_files_by_task = {}
         configured_tasks = (config_data or {}).get('tasklist', []) if isinstance(config_data, dict) else []
         same_name_counts = {}
         for task in configured_tasks:
@@ -7455,6 +7633,9 @@ def get_task_latest_info():
 
         for task in configured_tasks:
             task_name = _task_name(task)
+            task_key = json.dumps(_task_path_key(task), ensure_ascii=False, separators=(",", ":"))
+            latest_records_by_task[task_key] = None
+            latest_files_by_task[task_key] = None
             latest_time, best_file = _latest_transfer_for_task(
                 cursor, task, same_name_counts.get(task_name, 1)
             )
@@ -7476,6 +7657,7 @@ def get_task_latest_info():
                             "full": full_date          # 比较用的 YYYY-MM-DD 格式
                         }
                         save_path = _task_save_path(task)
+                        latest_records_by_task[task_key] = record_value
                         if save_path:
                             task_latest_records_by_path[save_path] = record_value
                         if same_name_counts.get(task_name, 1) == 1:
@@ -7488,6 +7670,7 @@ def get_task_latest_info():
                     file_name_without_ext = os.path.splitext(best_file)[0]
                     processed_name = process_season_episode_info(file_name_without_ext, task_name)
                     save_path = _task_save_path(task)
+                    latest_files_by_task[task_key] = processed_name
                     if save_path:
                         task_latest_files_by_path[save_path] = processed_name
                     if same_name_counts.get(task_name, 1) == 1:
@@ -7521,6 +7704,8 @@ def get_task_latest_info():
         # 路径键直接并入旧映射，兼容旧前端，同时让同名任务可以按 savepath 读取。
         task_latest_records.update(task_latest_records_by_path)
         task_latest_files.update(task_latest_files_by_path)
+        task_latest_records.update(latest_records_by_task)
+        task_latest_files.update(latest_files_by_task)
         db.close()
 
         return jsonify({
@@ -7556,7 +7741,7 @@ def get_calendar_today_updates_local():
         cur = rdb.conn.cursor()
         cur.execute(
             """
-                SELECT task_name, renamed_to, original_name, transfer_time, save_path
+            SELECT task_name, renamed_to, original_name, transfer_time, save_path, task_save_path
             FROM transfer_records
             WHERE task_name NOT IN ('rename', 'undo_rename')
               AND transfer_time >= ? AND transfer_time <= ?
@@ -7565,6 +7750,7 @@ def get_calendar_today_updates_local():
             (start_ms, end_ms)
         )
         rows = cur.fetchall() or []
+        rdb.close()
 
         # 建立 task_name -> (tmdb_id, show_name) 的映射，优先使用已绑定的 shows
         tmdb_map = {}
@@ -7573,7 +7759,9 @@ def get_calendar_today_updates_local():
             # shows 表有 bound_task_names，逐条解析绑定
             cur2 = cal_db.conn.cursor()
             cur2.execute('SELECT tmdb_id, name, bound_task_names FROM shows')
-            for tmdb_id, name, bound in (cur2.fetchall() or []):
+            show_rows = cur2.fetchall() or []
+            cal_db.close()
+            for tmdb_id, name, bound in show_rows:
                 try:
                     bound_list = []
                     if bound:
@@ -7590,12 +7778,10 @@ def get_calendar_today_updates_local():
         extractor = TaskExtractor()
         items = []
         configured_tasks = (config_data or {}).get('tasklist', []) if isinstance(config_data, dict) else []
-        same_name_counts = {}
-        for configured_task in configured_tasks:
-            configured_name = _task_name(configured_task)
-            if configured_name:
-                same_name_counts[configured_name] = same_name_counts.get(configured_name, 0) + 1
-        for task_name, renamed_to, original_name, transfer_time, save_path in rows:
+        for task_name, renamed_to, original_name, transfer_time, save_path, owner_path in rows:
+            task = _task_for_transfer_record(task_name, save_path, owner_path, configured_tasks)
+            if task is None:
+                continue
             # 解析进度信息
             base_name = os.path.splitext(renamed_to or '')[0]
             parsed = extractor.extract_progress_from_latest_file(base_name)
@@ -7605,13 +7791,14 @@ def get_calendar_today_updates_local():
             if not season and not ep and not air_date:
                 # 无法解析到有效信息则跳过
                 continue
+            match = (task.get("calendar_info") or {}).get("match") or {}
             bind = tmdb_map.get(task_name, {})
             items.append({
-                # 同名任务没有路径时不能安全地按名称回退到另一季；前端会优先使用路径。
-                'task_name': (task_name or '') if same_name_counts.get(task_name, 1) == 1 else '',
+                'task_name': task_name,
+                'task_save_path': _task_save_path(task),
                 'save_path': normalize_save_path(save_path),
-                'tmdb_id': bind.get('tmdb_id'),
-                'show_name': bind.get('show_name') or '',
+                'tmdb_id': match.get('tmdb_id') or bind.get('tmdb_id'),
+                'show_name': match.get('matched_show_name') or bind.get('show_name') or '',
                 'season_number': season,
                 'episode_number': ep,
                 'air_date': air_date
@@ -7634,28 +7821,7 @@ def delete_history_record():
     if not record_id:
         return jsonify({"success": False, "message": "未提供要删除的记录ID"})
     
-    # 初始化数据库
-    db = RecordDB()
-    
-    # 删除记录
-    deleted = db.delete_record(record_id)
-    # 热更新：根据记录 id 反查任务名并重算进度
-    try:
-        if deleted:
-            cursor = db.conn.cursor()
-            cursor.execute('SELECT task_name FROM transfer_records WHERE id = ?', (record_id,))
-            row = cursor.fetchone()
-            if row and row[0]:
-                recompute_task_metrics_and_notify(row[0])
-    except Exception:
-        pass
-
-    # 广播通知：有记录被删除，触发前端刷新任务/日历
-    try:
-        if deleted:
-            notify_calendar_changed('delete_records')
-    except Exception:
-        pass
+    deleted = _delete_transfer_records([record_id])
 
     if deleted:
         return jsonify({
@@ -7817,104 +7983,70 @@ def reset_folder():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
 
-    # 获取请求参数
-    save_path = request.json.get("save_path", "")
-    account_index = int(request.json.get("account_index", 0))  # 新增账号索引参数
-
-    if not save_path:
-        return jsonify({"success": False, "message": "保存路径不能为空"})
-
+    params = request.get_json(silent=True) or {}
+    path = normalize_save_path(params.get("save_path"))
+    if not path or path == "/":
+        return jsonify({"success": False, "message": "请选择网盘根目录以外的保存目录"})
     try:
-        # 验证账号索引
+        scoped = _validated_destination_request(params)
+        account_index = int(params.get("account_index", 0))
         if account_index < 0 or account_index >= len(config_data["cookie"]):
             return jsonify({"success": False, "message": "账号索引无效"})
-
-        # 初始化夸克网盘客户端
-        account = Quark(config_data["cookie"][account_index], account_index)
-        
-        # 1. 获取文件夹ID
-        # 先检查是否已有缓存的文件夹ID
-        folder_fid = account.savepath_fid.get(save_path)
-        
-        # 如果没有缓存的ID，则尝试创建文件夹以获取ID
-        if not folder_fid:
-            mkdir_result = account.mkdir(save_path)
-            if mkdir_result.get("code") == 0:
-                folder_fid = mkdir_result["data"]["fid"]
-                account.savepath_fid[save_path] = folder_fid
-            else:
-                return jsonify({"success": False, "message": f"获取文件夹ID失败: {mkdir_result.get('message', '未知错误')}"})
-        
-        # 2. 获取文件夹内的所有文件
-        file_list = account.ls_dir(folder_fid)
-        if isinstance(file_list, dict) and file_list.get("error"):
-            return jsonify({"success": False, "message": f"获取文件列表失败: {file_list.get('error', '未知错误')}"})
-        
-        # 收集所有文件ID
-        file_ids = []
-        for item in file_list:
-            file_ids.append(item["fid"])
-        
-        # 3. 删除所有文件
-        deleted_files = 0
-        if file_ids:
-            delete_result = account.delete(file_ids)
-            if delete_result.get("code") == 0:
-                deleted_files = len(file_ids)
-        
-        # 4. 删除相关的历史记录
-        deleted_records = 0
+        rdb = RecordDB()
         try:
-            # 初始化数据库
-            db = RecordDB()
-            
-            # 查询与该保存路径相关的所有记录
-            cursor = db.conn.cursor()
-            cursor.execute("SELECT id FROM transfer_records WHERE save_path = ?", (save_path,))
-            record_ids = [row[0] for row in cursor.fetchall()]
-            
-            # 删除找到的所有记录
-            for record_id in record_ids:
-                deleted_records += db.delete_record(record_id)
-            # 进度缓存（task_metrics/终态快照/手动状态）一并按路径清理：
-            # 否则脏指标残留会让引擎读到「已转存 N/总集数 集」直接跳过转存，重置后也无法恢复追更
-            try:
-                CalendarDB().delete_task_state_by_path(save_path)
-            except Exception:
-                pass
-            # 热更新：按保存路径推断任务名集合并触发进度重算
-            try:
-                if deleted_records > 0:
-                    cursor.execute("SELECT DISTINCT task_name FROM transfer_records WHERE save_path = ?", (save_path,))
-                    task_names = [row[0] for row in (cursor.fetchall() or []) if row and row[0]]
-                    for tn in task_names:
-                        recompute_task_metrics_and_notify(tn)
-            except Exception:
-                pass
-                
-        except Exception as e:
-            logging.error(f">>> 删除记录时出错: {str(e)}")
-            # 即使删除记录失败，也返回文件删除成功
-        
-        # 成功后通过 SSE 通知前端进行热更新
-        try:
-            notify_calendar_changed('reset_folder')
-        except Exception:
-            pass
+            if scoped:
+                name, original, path = scoped
+                destinations = rdb.get_task_destinations()
+                for other in config_data.get("tasklist") or []:
+                    if _task_path_key(other) == (name, original):
+                        continue
+                    other_pin = destinations.get(_task_path_key(other)) or {}
+                    other_path = other_pin.get("effective_save_path") or _task_save_path(other)
+                    if save_path_matches(other_path, path) or save_path_matches(path, other_path):
+                        return jsonify({"success": False, "message": "实际目录与其他任务共享，无法按任务重置"})
+            account = Quark(config_data["cookie"][account_index], account_index)
+            fid = _directory_fid(account, path)
+            files = account.ls_dir(fid) if fid else []
+            if not isinstance(files, list):
+                return jsonify({"success": False, "message": "获取文件列表失败"})
+            file_ids = [item["fid"] for item in files]
+            if file_ids:
+                result = account.delete(file_ids)
+                if result.get("code") != 0:
+                    return jsonify({"success": False, "message": result.get("message") or "重置目录失败"})
 
+            cal_db = CalendarDB()
+            try:
+                if scoped:
+                    deleted_records = rdb.delete_records_by_task(name, save_path=original)
+                    rename_records = _rename_records_in_directory(rdb, path, scoped, include_subpaths=True)
+                    deleted_records += sum(rdb.delete_record(record["id"]) for record in rename_records)
+                    cal_db.delete_task_state(name, save_path=original)
+                else:
+                    records = rdb.get_records_by_save_path(path, include_subpaths=True)
+                    deleted_records = sum(rdb.delete_record(record["id"]) for record in records)
+                    cal_db.delete_task_state_by_path(path)
+                    for name, original in {(rec["task_name"], rec.get("task_save_path")) for rec in records}:
+                        if original and name not in ("rename", "undo_rename"):
+                            cal_db.delete_task_state(name, save_path=original)
+            finally:
+                cal_db.close()
+        finally:
+            rdb.close()
+        notify_calendar_changed("reset_folder")
         return jsonify({
-            "success": True, 
-            "message": f"重置成功，删除了 {deleted_files} 个文件和 {deleted_records} 条记录",
-            "deleted_files": deleted_files,
-            "deleted_records": deleted_records
+            "success": True,
+            "message": f"重置成功，删除了 {len(file_ids)} 个文件和 {deleted_records} 条记录",
+            "deleted_files": len(file_ids),
+            "deleted_records": deleted_records,
         })
-        
-    except Exception as e:
-        logging.error(f">>> 重置文件夹时出错: {str(e)}")
-        return jsonify({"success": False, "message": f"重置文件夹时出错: {str(e)}"})
+    except Exception as exc:
+        logging.warning("重置文件夹失败: %s", exc)
+        return jsonify({"success": False, "message": f"重置文件夹时出错: {exc}"})
 
 
 # 获取文件列表
+
 @app.route("/file_list")
 def get_file_list():
     if not is_login():
@@ -8088,12 +8220,17 @@ def preview_rename():
         account = Quark(config_data["cookie"][account_index], account_index)
         
         # 获取文件列表
-        if folder_id == "root":
-            folder_id = "0"  # 根目录的ID为0
-        
+        scoped = _validated_destination_request(request.args)
+        if scoped:
+            expected_fid = _directory_fid(account, scoped[2])
+            if not expected_fid or (folder_id != "root" and str(folder_id) != str(expected_fid)):
+                return jsonify({"success": False, "message": "获取任务的实际目录失败"})
+            folder_id = expected_fid
+        elif folder_id == "root":
+            folder_id = "0"
         files = account.ls_dir(folder_id)
-        if isinstance(files, dict) and files.get("error"):
-            return jsonify({"success": False, "message": f"获取文件列表失败: {files.get('error', '未知错误')}"})
+        if not isinstance(files, list):
+            return jsonify({"success": False, "message": "获取文件列表失败"})
         
         # 使用高级过滤函数过滤文件
         filtered_files = advanced_filter_files(files, filterwords)
@@ -8216,6 +8353,21 @@ def preview_rename():
         return jsonify({"success": False, "message": f"预览重命名时出错: {str(e)}"})
 
 
+def _rename_records_in_directory(db, path, scoped, *, include_subpaths=False):
+    records = db.get_records_by_save_path(path, include_subpaths=include_subpaths)
+    expected_owner = scoped[1] if scoped else ""
+    return [record for record in records if record["task_name"] == "rename"
+            and (not record.get("task_save_path") or record["task_save_path"] == expected_owner)]
+
+
+def _directory_files_by_id(account, path):
+    fid = _directory_fid(account, path)
+    files = account.ls_dir(fid) if fid else None
+    if not isinstance(files, list):
+        raise ValueError("无法读取任务的实际目录")
+    return {str(item["fid"]): item for item in files}
+
+
 # 批量重命名
 @app.route("/batch_rename", methods=["POST"])
 def batch_rename():
@@ -8241,7 +8393,9 @@ def batch_rename():
         # 批量重命名
         success_count = 0
         failed_files = []
-        save_path = data.get("save_path", "")
+        scoped = _validated_destination_request(data)
+        save_path = scoped[2] if scoped else data.get("save_path", "")
+        directory_files = _directory_files_by_id(account, save_path) if scoped else None
         batch_time = int(time.time() * 1000)  # 批次时间戳，确保同一批transfer_time一致
         for file_item in files:
             file_id = file_item.get("file_id")
@@ -8249,6 +8403,10 @@ def batch_rename():
             original_name = file_item.get("old_name") or ""
             if file_id and new_name:
                 try:
+                    if directory_files is not None:
+                        item = directory_files.get(str(file_id))
+                        if not item or item.get("file_name") != original_name:
+                            raise ValueError("文件已变更，请重新预览")
                     result = account.rename(file_id, new_name)
                     if result.get("code") == 0:
                         success_count += 1
@@ -8262,7 +8420,8 @@ def batch_rename():
                             file_id=file_id,
                             file_type="file",
                             save_path=save_path,
-                            transfer_time=batch_time
+                            transfer_time=batch_time,
+                            task_save_path=scoped[1] if scoped else "",
                         )
                     else:
                         failed_files.append({
@@ -8310,10 +8469,12 @@ def undo_rename():
         if account_index < 0 or account_index >= len(config_data["cookie"]):
             return jsonify({"success": False, "message": "账号索引无效"})
 
+        scoped = _validated_destination_request(data)
         account = Quark(config_data["cookie"][account_index], account_index)
-        # 查询该目录下最近一次重命名（按transfer_time分组，task_name=rename）
-        records = record_db.get_records_by_save_path(save_path)
-        rename_records = [r for r in records if r["task_name"] == "rename"]
+        if scoped:
+            save_path = scoped[2]
+        directory_files = _directory_files_by_id(account, save_path) if scoped else None
+        rename_records = _rename_records_in_directory(record_db, save_path, scoped)
         if not rename_records:
             return jsonify({"success": False, "message": "没有可撤销的重命名记录"})
         # 找到最近一批（transfer_time最大值）
@@ -8326,6 +8487,10 @@ def undo_rename():
             file_id = rec["file_id"]
             old_name = rec["original_name"]
             try:
+                if directory_files is not None:
+                    item = directory_files.get(str(file_id))
+                    if not item or item.get("file_name") != rec["renamed_to"]:
+                        raise ValueError("文件已变更，无法撤销")
                 result = account.rename(file_id, old_name)
                 if result.get("code") == 0:
                     success_count += 1
@@ -8358,11 +8523,18 @@ def undo_rename():
 
 @app.route("/api/has_rename_record")
 def has_rename_record():
-    save_path = request.args.get("save_path", "")
-    db = RecordDB()
-    records = db.get_records_by_save_path(save_path)
-    has_rename = any(r["task_name"] == "rename" for r in records)
-    return jsonify({"has_rename": has_rename})
+    if not is_login():
+        return jsonify({"success": False, "has_rename": False, "message": "未登录"})
+    try:
+        scoped = _validated_destination_request(request.args)
+        path = scoped[2] if scoped else request.args.get("save_path", "")
+        db = RecordDB()
+        try:
+            return jsonify({"has_rename": bool(_rename_records_in_directory(db, path, scoped))})
+        finally:
+            db.close()
+    except ValueError as exc:
+        return jsonify({"success": False, "has_rename": False, "message": str(exc)})
 
 
 # 手动同步任务配置与数据库绑定关系
@@ -11586,7 +11758,15 @@ def calendar_edit_metadata():
                 logging.warning("无法处理自定义海报：缺少TMDB ID")
 
         if changed:
-            Config.write_json(CONFIG_PATH, config_data)
+            with Config.locked_file(CONFIG_PATH):
+                Config._replace_json(CONFIG_PATH, config_data)
+                final_name, path = _task_path_key(target)
+                if final_name != task_name:
+                    rdb = RecordDB()
+                    try:
+                        rdb.rename_task_destination(task_name, final_name, path)
+                    finally:
+                        rdb.close()
 
         # 任务改名时迁移手动状态；重新匹配节目或季号后，旧终结状态不能带到新任务范围。
         try:

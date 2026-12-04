@@ -53,8 +53,8 @@ def _open_and_migrate(instance, db_path, init_schema):
         if _schema_is_ready(instance, db_path):
             return
         cursor.execute('PRAGMA journal_mode=WAL')  # 库级设置，只需一次
-        init_schema(cursor)
-        instance.conn.commit()
+        with instance.conn:
+            init_schema(cursor)
         _mark_schema_ready(instance, db_path)
 
 def normalize_save_path(path):
@@ -72,13 +72,23 @@ def normalize_save_path(path):
     return value
 
 
+def record_belongs_to_task_path(record_save_path, record_task_save_path, task_save_path, same_name_count=1):
+    """优先使用记录的任务原路径，旧记录按实际目录或唯一任务名归属。"""
+    task_path = normalize_save_path(task_save_path)
+    owner_path = normalize_save_path(record_task_save_path)
+    if owner_path:
+        return owner_path == task_path
+
+    record_path = normalize_save_path(record_save_path)
+    if not record_path:
+        return same_name_count == 1
+    return bool(task_path and (record_path == task_path or record_path.startswith(task_path.rstrip('/') + '/')))
+
+
 def save_path_matches(record_path, task_path):
     """判断转存记录路径是否属于任务保存目录（包含其子目录）。"""
-    record = normalize_save_path(record_path)
-    task = normalize_save_path(task_path)
-    if not record or not task:
-        return False
-    return record == task or record.startswith(task + '/')
+    return record_belongs_to_task_path(record_path, None, task_path, same_name_count=0)
+
 
 def compute_calendar_refresh_schedule(now_ts, last_ts, interval_seconds):
     """计算是否应立即刷新，以及距离下次周期触发的秒数。
@@ -135,6 +145,9 @@ def retry_on_locked(max_retries=3, base_delay=0.1):
     return decorator
 
 class RecordDB:
+    # 写操作仅按明确目录归属匹配，无路径的旧记录没有可验证的任务键。
+    _TASK_RECORD_SCOPE = 'record_belongs_to_task_path(save_path, task_save_path, ?, 0)'
+
     def __init__(self, db_path="config/data.db"):
         self.db_path = db_path
         self.conn = None
@@ -143,9 +156,12 @@ class RecordDB:
     def init_db(self):
         # 连接/PRAGMA 每次执行，建表迁移每进程每库只做一次（见 _open_and_migrate）
         _open_and_migrate(self, self.db_path, self._init_db_schema)
+        self.conn.create_function('normalize_save_path', 1, normalize_save_path, deterministic=True)
+        self.conn.create_function('record_belongs_to_task_path', 4, record_belongs_to_task_path, deterministic=True)
 
     def _init_db_schema(self, cursor):
-        # 创建表，如果不存在
+        # 在检查旧字段前锁定写事务，避免两个进程同时迁移同一数据库。
+        cursor.execute('BEGIN IMMEDIATE')
         cursor.execute('''
         CREATE TABLE IF NOT EXISTS transfer_records (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,15 +175,29 @@ class RecordDB:
             modify_date INTEGER NOT NULL,
             file_id TEXT,
             file_type TEXT,
-            save_path TEXT
+            save_path TEXT,
+            task_save_path TEXT
         )
         ''')
-        
-        # 检查save_path字段是否存在，如果不存在则添加
-        cursor.execute("PRAGMA table_info(transfer_records)")
-        columns = [column[1] for column in cursor.fetchall()]
+
+        columns = {column[1] for column in cursor.execute('PRAGMA table_info(transfer_records)')}
         if 'save_path' not in columns:
             cursor.execute('ALTER TABLE transfer_records ADD COLUMN save_path TEXT')
+        if 'task_save_path' not in columns:
+            cursor.execute('ALTER TABLE transfer_records ADD COLUMN task_save_path TEXT')
+
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS task_transfer_destinations (
+            task_name TEXT NOT NULL,
+            task_save_path TEXT NOT NULL,
+            effective_save_path TEXT NOT NULL,
+            rule_id TEXT NOT NULL DEFAULT '',
+            rule_name TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (task_name, task_save_path)
+        )
+        ''')
+
     def close(self):
         if self.conn:
             try:
@@ -176,81 +206,129 @@ class RecordDB:
                 pass
     
     @retry_on_locked(max_retries=3, base_delay=0.1)
-    def add_record(self, task_name, original_name, renamed_to, file_size, modify_date, 
-                  duration="", resolution="", file_id="", file_type="", save_path="", transfer_time=None):
-        """添加一条转存记录"""
+    def get_task_destinations(self):
+        """读取固定目的地，以 (任务名, 规范化的任务原路径) 为键。"""
+        cursor = self.conn.cursor()
+        cursor.row_factory = sqlite3.Row
+        cursor.execute('SELECT * FROM task_transfer_destinations')
+        return {(row['task_name'], row['task_save_path']): dict(row) for row in cursor}
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def get_task_destination(self, task_name, task_save_path):
+        """读取指定任务的固定目的地。"""
+        cursor = self.conn.cursor()
+        cursor.row_factory = sqlite3.Row
+        cursor.execute(
+            'SELECT * FROM task_transfer_destinations WHERE task_name = ? AND task_save_path = ?',
+            (str(task_name or '').strip(), normalize_save_path(task_save_path)),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def pin_task_destination(self, task_name, task_save_path, effective_save_path,
+                             rule_id='', rule_name='', reason=''):
+        """首次写入目的地，并返回实际保存的行。"""
+        name = str(task_name or '').strip()
+        path = normalize_save_path(task_save_path)
+        with self.conn:
+            self.conn.execute(
+                'INSERT INTO task_transfer_destinations '
+                '(task_name, task_save_path, effective_save_path, rule_id, rule_name, reason) '
+                'VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (task_name, task_save_path) DO NOTHING',
+                (name, path, normalize_save_path(effective_save_path), rule_id or '', rule_name or '', reason or ''),
+            )
+            return self.get_task_destination(name, path)
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def delete_task_destination(self, task_name, task_save_path=None):
+        """删除指定任务键的固定目的地，省略路径时删除同名的全部目的地。"""
+        name = str(task_name or '').strip()
+        with self.conn:
+            if task_save_path is None:
+                cursor = self.conn.execute('DELETE FROM task_transfer_destinations WHERE task_name = ?', (name,))
+            else:
+                cursor = self.conn.execute(
+                    'DELETE FROM task_transfer_destinations WHERE task_name = ? AND task_save_path = ?',
+                    (name, normalize_save_path(task_save_path)),
+                )
+            return cursor.rowcount
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def rename_task_destination(self, old_task_name, new_task_name, task_save_path):
+        """原子迁移固定目的地与有明确归属的记录，新键已有目的地时保留两边。"""
+        old_name = str(old_task_name or '').strip()
+        new_name = str(new_task_name or '').strip()
+        path = normalize_save_path(task_save_path)
+        if not old_name or not new_name or old_name == new_name:
+            return False
+
+        with self.conn:
+            self.conn.execute('BEGIN IMMEDIATE')
+            if self.get_task_destination(new_name, path) is not None:
+                return False
+            pin = self.conn.execute(
+                'UPDATE task_transfer_destinations SET task_name = ? WHERE task_name = ? AND task_save_path = ?',
+                (new_name, old_name, path),
+            )
+            records = self.conn.execute(
+                f'UPDATE transfer_records SET task_name = ? WHERE task_name = ? AND {self._TASK_RECORD_SCOPE}',
+                (new_name, old_name, path),
+            )
+            return bool(pin.rowcount or records.rowcount)
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def add_record(self, task_name, original_name, renamed_to, file_size, modify_date,
+                   duration="", resolution="", file_id="", file_type="", save_path="", transfer_time=None,
+                   *, task_save_path=''):
+        """添加一条转存记录，分别存储文件实际目录和任务原路径。"""
         cursor = self.conn.cursor()
         now_ms = int(time.time() * 1000) if transfer_time is None else transfer_time
         cursor.execute(
-            "INSERT INTO transfer_records (transfer_time, task_name, original_name, renamed_to, file_size, "
-            "duration, resolution, modify_date, file_id, file_type, save_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (now_ms, task_name, original_name, renamed_to, file_size, 
-             duration, resolution, modify_date, file_id, file_type, save_path)
+            'INSERT INTO transfer_records (transfer_time, task_name, original_name, renamed_to, file_size, '
+            'duration, resolution, modify_date, file_id, file_type, save_path, task_save_path) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (now_ms, task_name, original_name, renamed_to, file_size, duration, resolution, modify_date,
+             file_id, file_type, save_path, normalize_save_path(task_save_path) or None),
         )
         self.conn.commit()
         return cursor.lastrowid
     
     @retry_on_locked(max_retries=3, base_delay=0.1)
-    def update_renamed_to(self, file_id, original_name, renamed_to, task_name="", save_path=""):
-        """更新最近一条记录的renamed_to字段
-        
-        Args:
-            file_id: 文件ID
-            original_name: 原文件名
-            renamed_to: 重命名后的文件名
-            task_name: 任务名称，可选项，如提供则作为附加筛选条件
-            save_path: 保存路径，可选项，如提供则同时更新保存路径
-            
-        Returns:
-            更新的记录数量
-        """
-        cursor = self.conn.cursor()
-        
-        # 构建查询条件
+    def update_renamed_to(self, file_id, original_name, renamed_to, task_name="", save_path="", *,
+                          task_save_path='', match_save_path=''):
+        """更新最近一条匹配记录。save_path 为新实际目录，两个路径关键字用于筛选。"""
         conditions = []
         params = []
-        
-        if file_id:
-            conditions.append("file_id = ?")
-            params.append(file_id)
-        
-        if original_name:
-            conditions.append("original_name = ?")
-            params.append(original_name)
-        
-        if task_name:
-            conditions.append("task_name = ?")
-            params.append(task_name)
-        
-        # 如果没有提供有效的识别条件，则返回0表示未更新任何记录
+        for field, value in (('file_id', file_id), ('original_name', original_name), ('task_name', task_name)):
+            if value:
+                conditions.append(f'{field} = ?')
+                params.append(value)
         if not conditions:
             return 0
-            
-        # 构建WHERE子句
-        where_clause = " AND ".join(conditions)
-        
-        # 查找最近添加的匹配记录
-        query = f"SELECT id FROM transfer_records WHERE {where_clause} ORDER BY transfer_time DESC LIMIT 1"
-        cursor.execute(query, params)
-        result = cursor.fetchone()
-        
-        if result:
-            record_id = result[0]
-            # 根据是否提供save_path决定更新哪些字段
-            if save_path:
-                cursor.execute(
-                    "UPDATE transfer_records SET renamed_to = ?, save_path = ? WHERE id = ?",
-                    (renamed_to, save_path, record_id)
-                )
-            else:
-                cursor.execute(
-                    "UPDATE transfer_records SET renamed_to = ? WHERE id = ?",
-                    (renamed_to, record_id)
-                )
-            self.conn.commit()
+
+        task_path = normalize_save_path(task_save_path)
+        if task_path:
+            conditions.append(self._TASK_RECORD_SCOPE)
+            params.append(task_path)
+        actual_path = normalize_save_path(match_save_path)
+        if actual_path:
+            conditions.append('normalize_save_path(save_path) = ?')
+            params.append(actual_path)
+
+        changes = ['renamed_to = ?']
+        values = [renamed_to]
+        if save_path:
+            changes.append('save_path = ?')
+            values.append(save_path)
+        with self.conn:
+            cursor = self.conn.execute(
+                f"UPDATE transfer_records SET {', '.join(changes)} WHERE id = ("
+                f"SELECT id FROM transfer_records WHERE {' AND '.join(conditions)} "
+                "ORDER BY transfer_time DESC LIMIT 1)",
+                values + params,
+            )
             return cursor.rowcount
-        
-        return 0
     
     @retry_on_locked(max_retries=3, base_delay=0.1)
     def get_records(self, page=1, page_size=20, sort_by="transfer_time", order="desc", 
@@ -398,30 +476,20 @@ class RecordDB:
 
     @retry_on_locked(max_retries=3, base_delay=0.1)
     def delete_records_by_task(self, task_name, save_path=None):
-        """删除任务的转存记录（删除任务时同步清理，避免同名新任务继承旧记录）。
-
-        save_path 为空时删除该任务名的全部记录（任务已不存在时的兜底）；
-        传入路径时只删除该目录（含子目录）下的记录，保护同名多季兄弟任务。
-        返回删除的记录数。
-        """
+        """删除任务历史并保留固定目的地。指定路径时仅删除归属于该任务键的记录。"""
         name = str(task_name or '').strip()
         if not name:
             return 0
-        cursor = self.conn.cursor()
-        try:
-            if save_path is None or str(save_path).strip() == '':
-                cursor.execute('DELETE FROM transfer_records WHERE task_name = ?', (name,))
-            else:
-                path = normalize_save_path(save_path)
-                cursor.execute(
-                    'DELETE FROM transfer_records WHERE task_name = ? AND (save_path = ? OR save_path LIKE ?)',
-                    (name, path, path + '/%')
+        path = normalize_save_path(save_path)
+        with self.conn:
+            if path:
+                cursor = self.conn.execute(
+                    f'DELETE FROM transfer_records WHERE task_name = ? AND {self._TASK_RECORD_SCOPE}',
+                    (name, path),
                 )
-            deleted = int(cursor.rowcount or 0)
-            self.conn.commit()
-            return deleted
-        except Exception:
-            return 0
+            else:
+                cursor = self.conn.execute('DELETE FROM transfer_records WHERE task_name = ?', (name,))
+            return cursor.rowcount
 
     @retry_on_locked(max_retries=3, base_delay=0.1)
     def get_records_by_save_path(self, save_path, include_subpaths=False):
@@ -437,9 +505,11 @@ class RecordDB:
         cursor = self.conn.cursor()
         
         if include_subpaths:
-            # 如果包含子路径，使用LIKE查询
-            query = "SELECT * FROM transfer_records WHERE save_path LIKE ? ORDER BY transfer_time DESC"
-            cursor.execute(query, [f"{save_path}%"])
+            cursor.execute(
+                'SELECT * FROM transfer_records WHERE record_belongs_to_task_path(save_path, NULL, ?, 0) '
+                'ORDER BY transfer_time DESC',
+                (save_path,),
+            )
         else:
             # 精确匹配路径
             query = "SELECT * FROM transfer_records WHERE save_path = ? ORDER BY transfer_time DESC"
@@ -1328,8 +1398,8 @@ class CalendarDB:
 
         同名任务的另一季（或改过保存路径的旧任务）删除后，其 (name, path) 行
         不会被按名清理识别（任务名仍被存活任务使用）。这里按当前任务的精确
-        (name, path) 集合兜底：状态表按精确键删；转存记录归属判断与展示口径
-        一致（记录路径等于任务路径或在任务路径之下才算归属），其余删除。
+        (name, path) 集合兜底：状态表按精确键删；转存记录优先匹配任务原路径，
+        缺少归属信息的旧记录按实际目录判断。
         rename/undo_rename 是重命名操作日志，保留。返回删除行数。
         """
         try:
@@ -1363,27 +1433,23 @@ class CalendarDB:
                 except Exception:
                     continue
 
-            # 转存记录：同名且路径归属（含子目录）才算存活任务的记录
+            # 启动时可能尚未实例化 RecordDB，兼容还未迁移的旧表。
             try:
+                columns = {column[1] for column in cursor.execute('PRAGMA table_info(transfer_records)')}
+                record_column = 'save_path' if 'save_path' in columns else 'NULL'
+                owner_column = 'task_save_path' if 'task_save_path' in columns else 'NULL'
                 cursor.execute(
-                    'SELECT id, task_name, save_path FROM transfer_records '
+                    f'SELECT id, task_name, {record_column}, {owner_column} FROM transfer_records '
                     "WHERE task_name NOT IN ('rename', 'undo_rename')"
                 )
-                for record_id, task_name, record_path in (cursor.fetchall() or []):
+                for record_id, task_name, record_path, owner_path in cursor.fetchall():
                     name = str(task_name or '').strip()
-                    record_path = normalize_save_path(record_path)
-                    owned = False
-                    if record_path:
-                        for task_path in valid_paths_by_name.get(name, []):
-                            if record_path == task_path or record_path.startswith(task_path + '/'):
-                                owned = True
-                                break
-                    else:
-                        # 旧版本空路径记录：任务名仍存活时保留（与展示侧按任务名回退归属的口径一致）
-                        owned = name in valid_paths_by_name
-                    if not owned:
-                        cursor.execute('DELETE FROM transfer_records WHERE id = ?', (record_id,))
-                        deleted += int(cursor.rowcount or 0)
+                    # 无路径的旧记录只要仍有一个可能归属的同名任务就保留。
+                    if any(record_belongs_to_task_path(record_path, owner_path, task_path)
+                           for task_path in valid_paths_by_name.get(name, [])):
+                        continue
+                    cursor.execute('DELETE FROM transfer_records WHERE id = ?', (record_id,))
+                    deleted += int(cursor.rowcount or 0)
             except Exception:
                 pass
 
