@@ -40,25 +40,52 @@ export default {
 </script>
 
 <template>
-  <fieldset class="form-group mb-2">
-    <legend class="col-form-label pt-0">{{ label }}</legend>
-    <select class="custom-select custom-select-sm" :aria-label="label" @change="choose">
-      <option value="">添加{{ label }}</option>
-      <option v-for="option in unselectedOptions" :key="option.value" :value="option.value">{{ option.text }}</option>
-    </select>
+  <fieldset class="task-field mb-0">
+    <legend class="col-form-label">{{ label }}</legend>
+    <div class="filter-select">
+      <div class="filter-select-field">
+        <select class="filter-select-native" :aria-label="label" @change="choose">
+          <option value="">添加{{ label }}</option>
+          <option v-for="option in unselectedOptions" :key="option.value" :value="option.value">{{ option.text }}</option>
+        </select>
+        <i class="bi bi-chevron-down filter-select-arrow" aria-hidden="true"></i>
+      </div>
+    </div>
     <div class="input-group input-group-sm mt-1">
       <input v-model="code" type="text" class="form-control" :class="{ 'is-invalid': invalidCode }"
-             :aria-label="label + '代码'" :placeholder="codeHint" @input="invalidCode = false" @keydown.enter.prevent="addCode">
+             :aria-label="label + '代码'" :aria-invalid="invalidCode || undefined" :placeholder="codeHint"
+             @input="invalidCode = false" @keydown.enter.prevent="addCode">
       <div class="input-group-append">
         <button type="button" class="btn btn-outline-secondary" :aria-label="'添加' + label + '代码'" :disabled="!code.trim()" @click="addCode">添加</button>
       </div>
     </div>
-    <small v-if="invalidCode" class="text-danger">请输入有效的代码</small>
-    <div v-if="values.length" class="mt-1">
-      <button v-for="value in values" :key="value" type="button" class="btn btn-outline-secondary btn-sm mr-1 mb-1"
+    <small v-if="invalidCode" class="text-danger d-block mt-1" role="status">请输入有效的代码</small>
+    <div v-if="values.length" class="selected-options mt-2">
+      <button v-for="value in values" :key="value" type="button" class="btn btn-outline-secondary btn-sm"
               :aria-label="'移除' + optionText(value)" @click="$emit('change', values.filter(item => item !== value))">
-        {{ optionText(value) }} <span aria-hidden="true">×</span>
+        <span>{{ optionText(value) }}</span><i class="bi bi-x-lg" aria-hidden="true"></i>
       </button>
     </div>
   </fieldset>
 </template>
+
+<style scoped>
+.selected-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.selected-options > .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.selected-options > .btn span {
+  min-width: 0;
+}
+</style>

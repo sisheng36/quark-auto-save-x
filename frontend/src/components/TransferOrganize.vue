@@ -35,6 +35,7 @@ export default {
       statusFilter: '',
       request: '',
       preview: null,
+      previewOpener: null,
       confirmed: false,
       moveResult: null,
       error: ''
@@ -73,7 +74,13 @@ export default {
     },
     clearPreview() {
       this.preview = null;
+      this.previewOpener = null;
       this.confirmed = false;
+    },
+    closePreview() {
+      const opener = this.previewOpener;
+      this.clearPreview();
+      this.$nextTick(() => (opener?.isConnected && !opener.disabled ? opener : this.$refs.entry)?.focus());
     },
     onToggle(event) {
       if (event.currentTarget.open && this.active) {
@@ -99,8 +106,9 @@ export default {
         this.request = '';
       }
     },
-    async previewTask(task) {
+    async previewTask(task, opener) {
       if (this.request) return;
+      if (opener) this.previewOpener = opener;
       const { task_name, task_save_path } = task;
       this.request = 'preview';
       this.confirmed = false;
@@ -149,102 +157,119 @@ export default {
 </script>
 
 <template>
-  <details ref="panel" class="organize-panel rounded px-3 py-2 mb-3" @toggle="onToggle">
-    <summary class="font-weight-bold">旧媒体分类整理</summary>
-    <p class="small text-muted my-2">
-      按当前分类规则整理第一个转存账号的任务目录。任务已删除时，可在文件列表中选择剧集或季目录进行分类整理。
-    </p>
-    <p v-if="classificationEnabled === false" class="alert alert-info small py-2 mb-2" role="status">
-      自动分类已关闭。若有待核验的移动，可重新预览并按提示处理。
-    </p>
-    <div class="form-row align-items-end mb-2">
-      <label class="col-sm-6 mb-2 mb-sm-0 small">
-        搜索任务
-        <input v-model="query" type="search" class="form-control form-control-sm" placeholder="任务名称或目录路径">
-      </label>
-      <label class="col-sm-4 mb-2 mb-sm-0 small">
-        任务状态
-        <select v-model="statusFilter" class="custom-select custom-select-sm">
-          <option value="">全部状态</option>
-          <option v-for="(detail, status) in taskStatuses" :key="status" :value="status">{{ detail.label }}</option>
-        </select>
-      </label>
-      <div class="col-sm-2">
-        <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="!!request" @click="loadTasks">刷新任务</button>
-      </div>
-    </div>
+  <details ref="panel" class="file-organize-tool" @toggle="onToggle">
+    <summary ref="entry" class="btn btn-outline-secondary btn-sm file-organize-entry" aria-controls="transferOrganizeBody">
+      <i class="bi bi-archive" aria-hidden="true"></i>
+      <span>旧媒体分类整理</span>
+      <i class="bi bi-chevron-down file-organize-chevron" aria-hidden="true"></i>
+    </summary>
 
-    <p v-if="progress" class="small text-muted mb-2" role="status">{{ progress }}</p>
-    <p v-if="error" class="alert alert-danger small py-2 mb-2" role="alert">{{ error }}</p>
-    <div v-if="moveResult" class="alert small py-2 mb-2"
-         :class="moveResult.status === 'moved' ? 'alert-success' : 'alert-warning'" role="status">
-      <strong class="organize-path">{{ moveResult.task_name }}</strong>
-      <template v-if="moveResult.status === 'moved'"> · {{ moveResult.message || '目录移动已完成。' }}</template>
-      <template v-else>
-        · {{ moveResult.message || '移动结果待核验。' }}
-        <button type="button" class="btn btn-outline-secondary btn-sm ml-sm-2" :disabled="!!request"
-                @click="previewTask(moveResult)">重新预览</button>
-      </template>
-    </div>
+    <div id="transferOrganizeBody" class="file-organize-pane">
+      <p class="text-muted mb-0">
+        按当前分类规则整理第一个转存账号的任务目录。任务已删除时，可在文件列表中选择剧集或季目录进行分类整理。
+      </p>
+      <p v-if="classificationEnabled === false" class="alert alert-info file-organize-note" role="status">
+        <i class="bi bi-exclamation-circle" aria-hidden="true"></i>
+        自动分类已关闭。若有待核验的移动，可重新预览并按提示处理。
+      </p>
 
-    <section v-if="preview && request !== 'preview'" class="organize-panel rounded p-3 mb-2" aria-labelledby="transferOrganizePreviewTitle">
-      <h3 id="transferOrganizePreviewTitle" ref="previewTitle" class="h6 mb-2 organize-path" tabindex="-1">
-        整理预览 · {{ preview.task_name }} <span class="badge" :class="statusInfo(preview.status).badge">{{ statusInfo(preview.status).label }}</span>
-      </h3>
-      <dl class="row small mb-2">
-        <dt class="col-sm-3">任务原路径</dt><dd class="col-sm-9 organize-path">{{ preview.task_save_path }}</dd>
-        <dt class="col-sm-3">源目录</dt><dd class="col-sm-9 organize-path">{{ preview.source_path || '—' }}</dd>
-        <dt class="col-sm-3">目标目录</dt><dd class="col-sm-9 organize-path">{{ preview.target_path || '—' }}</dd>
-        <template v-if="preview.rule_name">
-          <dt class="col-sm-3">分类规则</dt><dd class="col-sm-9 organize-path">{{ preview.rule_name }}</dd>
-        </template>
-      </dl>
-      <p v-if="preview.message" class="small mb-2 organize-path">{{ preview.message }}</p>
-      <template v-if="canMove">
-        <p class="small mb-2">
-          {{ preview.status === 'pending' ? '此操作会核验上一次的移动结果，必要时继续移动整个任务目录。' : '此操作会移动整个任务目录，后续转存将使用目标目录。' }}
-        </p>
-        <label class="d-block small mb-2">
-          <input v-model="confirmed" type="checkbox" :disabled="!!request"> 我已核对源目录和目标目录，同意按预览执行
-        </label>
-        <button type="button" class="btn btn-danger btn-sm mr-2" :disabled="!!request || !confirmed" @click="moveDirectory">
-          {{ preview.status === 'pending' ? '核验并恢复' : '确认移动整个目录' }}
-        </button>
-      </template>
-      <button v-else-if="preview.status === 'pending'" type="button" class="btn btn-outline-secondary btn-sm mr-2"
-              :disabled="!!request" @click="previewTask(preview)">重新预览</button>
-      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="!!request" @click="clearPreview">关闭预览</button>
-    </section>
-
-    <p v-if="filteredTasks.length" class="small text-muted mb-1">显示 {{ filteredTasks.length }} / {{ items.length }} 个任务</p>
-    <ul v-if="filteredTasks.length" class="organize-items list-unstyled mb-1" aria-label="旧媒体任务">
-      <li v-for="(item, index) in filteredTasks" :key="taskKey(item) + index" class="organize-row d-sm-flex align-items-sm-start justify-content-between py-2">
-        <div class="organize-path mr-sm-3">
-          <strong>{{ item.task_name }}</strong> <span class="badge" :class="statusInfo(item.status).badge">{{ statusInfo(item.status).label }}</span>
-          <div class="small text-muted">任务原路径 · {{ item.task_save_path }}</div>
-          <div v-if="item.source_path && item.source_path !== item.task_save_path" class="small text-muted">源目录 · {{ item.source_path }}</div>
-          <div v-if="item.target_path" class="small text-muted">目标目录 · {{ item.target_path }}</div>
-          <div v-if="item.message" class="small">{{ item.message }}</div>
+      <div class="file-organize-form">
+        <div class="file-organize-field">
+          <label for="transferOrganizeQuery">搜索任务</label>
+          <div class="input-group input-group-sm file-organize-input">
+            <div class="input-group-prepend" aria-hidden="true">
+              <span class="input-group-text"><i class="bi bi-search"></i></span>
+            </div>
+            <input id="transferOrganizeQuery" v-model="query" type="search" class="form-control" placeholder="任务名称或目录路径">
+          </div>
         </div>
-        <button v-if="item.can_preview" type="button" class="btn btn-outline-primary btn-sm flex-shrink-0 mt-2 mt-sm-0"
-                :disabled="!!request" @click="previewTask(item)">{{ item.status === 'pending' ? '预览待核验移动' : '预览整理' }}</button>
-      </li>
-    </ul>
-    <p v-else-if="classificationEnabled !== null && request !== 'tasks'" class="small text-muted mb-1">
-      {{ items.length ? '没有符合筛选条件的任务。' : '暂无可列出的任务。' }}
-    </p>
+        <div class="file-organize-field file-organize-filter">
+          <label for="transferOrganizeStatus">任务状态</label>
+          <select id="transferOrganizeStatus" v-model="statusFilter" class="form-control form-control-sm">
+            <option value="">全部状态</option>
+            <option v-for="(detail, status) in taskStatuses" :key="status" :value="status">{{ detail.label }}</option>
+          </select>
+        </div>
+        <button type="button" class="btn btn-outline-secondary btn-sm file-organize-action" :disabled="!!request" @click="loadTasks">
+          <i class="bi bi-arrow-clockwise" aria-hidden="true"></i> 刷新任务
+        </button>
+      </div>
+
+      <p v-if="progress" class="file-organize-status text-muted mb-0" role="status">
+        <span class="spinner-border spinner-border-sm" aria-hidden="true"></span> {{ progress }}
+      </p>
+      <p v-if="error" class="alert alert-danger file-organize-note" role="alert">{{ error }}</p>
+      <div v-if="moveResult" class="alert file-organize-note"
+           :class="moveResult.status === 'moved' ? 'alert-success' : 'alert-warning'">
+        <div role="status">
+          <i class="bi" :class="moveResult.status === 'moved' ? 'bi-check-circle-fill' : 'bi-clock-history'" aria-hidden="true"></i>
+          <strong>{{ moveResult.task_name }}</strong>
+          <template v-if="moveResult.status === 'moved'"> · {{ moveResult.message || '目录移动已完成。' }}</template>
+          <template v-else> · {{ moveResult.message || '移动结果待核验。' }}</template>
+        </div>
+        <button v-if="moveResult.status === 'pending'" type="button" class="btn btn-outline-secondary btn-sm file-organize-action mt-2"
+                :disabled="!!request" @click="previewTask(moveResult, $event.currentTarget)">重新预览</button>
+      </div>
+
+      <section v-if="preview && request !== 'preview'" class="file-organize-preview" aria-labelledby="transferOrganizePreviewTitle">
+        <div class="file-organize-heading">
+          <h3 id="transferOrganizePreviewTitle" ref="previewTitle" class="h6 mb-0" tabindex="-1">
+            <i class="bi bi-eye" aria-hidden="true"></i> 整理预览 · {{ preview.task_name }}
+          </h3>
+          <span class="badge badge-pill" :class="statusInfo(preview.status).badge">{{ statusInfo(preview.status).label }}</span>
+        </div>
+        <dl class="file-organize-paths">
+          <dt>任务原路径</dt><dd>{{ preview.task_save_path }}</dd>
+          <dt>源目录</dt><dd>{{ preview.source_path || '—' }}</dd>
+          <dt>目标目录</dt><dd class="file-organize-target">{{ preview.target_path || '—' }}</dd>
+          <template v-if="preview.rule_name">
+            <dt>分类规则</dt><dd>{{ preview.rule_name }}</dd>
+          </template>
+        </dl>
+        <p v-if="preview.message" class="mb-0">{{ preview.message }}</p>
+        <template v-if="canMove">
+          <p class="text-muted mb-0">
+            {{ preview.status === 'pending' ? '此操作会核验上一次的移动结果，必要时继续移动整个任务目录。' : '此操作会移动整个任务目录，后续转存将使用目标目录。' }}
+          </p>
+          <label class="file-organize-check mb-0">
+            <input v-model="confirmed" type="checkbox" :disabled="!!request">
+            <span>我已核对源目录和目标目录，同意按预览执行</span>
+          </label>
+        </template>
+        <div class="file-organize-actions">
+          <button v-if="canMove" type="button" class="btn btn-danger btn-sm file-organize-action" :disabled="!!request || !confirmed" @click="moveDirectory">
+            <i class="bi bi-arrow-right" aria-hidden="true"></i>
+            {{ preview.status === 'pending' ? '核验并恢复' : '确认移动整个目录' }}
+          </button>
+          <button v-else-if="preview.status === 'pending'" type="button" class="btn btn-outline-secondary btn-sm file-organize-action"
+                  :disabled="!!request" @click="previewTask(preview)">重新预览</button>
+          <button type="button" class="btn btn-outline-secondary btn-sm file-organize-action" :disabled="!!request" @click="closePreview">关闭预览</button>
+        </div>
+      </section>
+
+      <p v-if="filteredTasks.length" class="text-muted mb-0">显示 {{ filteredTasks.length }} / {{ items.length }} 个任务</p>
+      <ul v-if="filteredTasks.length" class="file-organize-scroll file-organize-task-list list-unstyled mb-0"
+          aria-label="旧媒体任务" tabindex="0">
+        <li v-for="(item, index) in filteredTasks" :key="taskKey(item) + index" class="file-organize-task-row">
+          <div class="file-organize-task-detail">
+            <div class="file-organize-heading">
+              <strong><i class="bi bi-folder" aria-hidden="true"></i> {{ item.task_name }}</strong>
+              <span class="badge badge-pill" :class="statusInfo(item.status).badge">{{ statusInfo(item.status).label }}</span>
+            </div>
+            <div class="text-muted">任务原路径 · {{ item.task_save_path }}</div>
+            <div v-if="item.source_path && item.source_path !== item.task_save_path" class="text-muted">源目录 · {{ item.source_path }}</div>
+            <div v-if="item.target_path" class="text-muted">目标目录 · {{ item.target_path }}</div>
+            <div v-if="item.message">{{ item.message }}</div>
+          </div>
+          <button v-if="item.can_preview" type="button" class="btn btn-outline-primary btn-sm file-organize-action"
+                  :disabled="!!request" @click="previewTask(item, $event.currentTarget)">
+            <i class="bi bi-eye" aria-hidden="true"></i> {{ item.status === 'pending' ? '预览待核验移动' : '预览整理' }}
+          </button>
+        </li>
+      </ul>
+      <p v-else-if="classificationEnabled !== null && request !== 'tasks'" class="text-muted mb-0">
+        {{ items.length ? '没有符合筛选条件的任务。' : '暂无可列出的任务。' }}
+      </p>
+    </div>
   </details>
 </template>
-
-<style scoped>
-.organize-panel,
-.organize-row + .organize-row {
-  border-color: var(--glass-border);
-  border-style: solid;
-}
-.organize-panel { border-width: 1px; }
-.organize-row + .organize-row { border-width: 1px 0 0; }
-summary { cursor: pointer; }
-.organize-items { max-height: 22rem; overflow-y: auto; }
-.organize-path { min-width: 0; overflow-wrap: anywhere; }
-</style>

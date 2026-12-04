@@ -1864,11 +1864,8 @@
             </div>
           </div>
 
-          <!-- 保留整理组件的移动结果，切换标签页后仍能刷新任务目的地 -->
           <div v-show="activeTab === 'filemanager'" :class="{ 'glass-tab': activeTab === 'filemanager' }">
             <div style="height: 20px;"></div>
-            <transfer-organize :active="activeTab === 'filemanager'"
-                               @changed="refreshTransferDestinations(); refreshCurrentFolderCache()"></transfer-organize>
             <template v-if="activeTab === 'filemanager'">
             <!-- 账号选择栏 -->
             <div class="row file-manager-account-selector">
@@ -1981,16 +1978,21 @@
               </ol>
             </nav>
             </template>
-            <library-transfer-organize :active="activeTab === 'filemanager'"
-                                       :account-index="fileManager.selectedAccountIndex"
-                                       :account-name="fileManagerAccountName"
-                                       :selection="fileManagerLibrarySelection"
-                                       @changed="onLibraryDirectoryMoved"></library-transfer-organize>
-            <library-batch-organize :active="activeTab === 'filemanager'"
-                                    :account-index="fileManager.selectedAccountIndex"
-                                    :account-name="fileManagerAccountName"
-                                    :directory="fileManagerLibraryDirectory"
-                                    @changed="onLibraryDirectoriesMoved"></library-batch-organize>
+            <!-- 保留整理组件状态，以便切换标签页后仍能刷新和核验移动结果 -->
+            <section class="file-organize-tools" aria-label="媒体分类工具">
+              <transfer-organize :active="activeTab === 'filemanager'"
+                                 @changed="refreshTransferDestinations(); refreshCurrentFolderCache()"></transfer-organize>
+              <library-transfer-organize :active="activeTab === 'filemanager'"
+                                         :account-index="fileManager.selectedAccountIndex"
+                                         :account-name="fileManagerAccountName"
+                                         :selection="fileManagerLibrarySelection"
+                                         @changed="onLibraryDirectoryMoved"></library-transfer-organize>
+              <library-batch-organize :active="activeTab === 'filemanager'"
+                                      :account-index="fileManager.selectedAccountIndex"
+                                      :account-name="fileManagerAccountName"
+                                      :directory="fileManagerLibraryDirectory"
+                                      @changed="onLibraryDirectoriesMoved"></library-batch-organize>
+            </section>
             <template v-if="activeTab === 'filemanager'">
 
             <!-- 文件表格 -->
@@ -2698,10 +2700,12 @@
       <div class="modal-dialog modal-lg modal-dialog-scrollable">
         <div class="modal-content">
           <div class="modal-header">
-            <h5 class="modal-title" id="taskDestinationModalTitle">任务实际转存目录</h5>
-            <button type="button" class="close" data-dismiss="modal" aria-label="关闭"><span aria-hidden="true">×</span></button>
+            <h5 class="modal-title font-weight-bold" id="taskDestinationModalTitle">任务实际转存目录</h5>
+            <button type="button" class="close" data-dismiss="modal" aria-label="关闭">
+              <i class="bi bi-x-lg" aria-hidden="true"></i>
+            </button>
           </div>
-          <div class="modal-body">
+          <div class="modal-body small">
             <task-destination-browser :context="taskDestinationBrowser" @changed="showToast($event)"></task-destination-browser>
           </div>
           <div class="modal-footer">

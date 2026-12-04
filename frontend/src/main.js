@@ -7,6 +7,7 @@ import TaskDestinationBrowser from './components/TaskDestinationBrowser.vue';
 import TransferOrganize from './components/TransferOrganize.vue';
 import LibraryTransferOrganize from './components/LibraryTransferOrganize.vue';
 import LibraryBatchOrganize from './components/LibraryBatchOrganize.vue';
+import './fileOrganize.css';
 
 const app = createApp(App);
 // 压缩模板编译产物中的空白文本节点，减少首次挂载时的 DOM 创建量

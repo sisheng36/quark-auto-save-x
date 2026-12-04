@@ -104,6 +104,12 @@ export default {
       this.resetDraft();
       this.$nextTick(() => this.$refs.entry?.focus());
     },
+    previewOnEnter(event) {
+      if (event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void this.previewDirectory();
+    },
     async previewDirectory() {
       if (!this.draftIsCurrent || this.previewBusy || this.selectedDirectoryBusy) return;
       const { account_index, source_path, source_fid } = this.source;
@@ -177,76 +183,113 @@ export default {
 </script>
 
 <template>
-  <section class="library-transfer-organize rounded px-3 py-2 mb-3" aria-label="剧集目录分类整理">
-    <div class="library-organize-bar d-flex align-items-center flex-wrap">
-      <button type="button" ref="entry" class="btn btn-outline-primary btn-sm"
-              :disabled="!selection || selectedDirectoryBusy" :aria-expanded="!!source" aria-controls="libraryOrganizeDraft"
-              aria-describedby="libraryOrganizeHint" @click="source ? closeDraft() : openDraft()">分类整理</button>
-      <span id="libraryOrganizeHint" class="small text-muted library-organize-path">
+  <section class="library-transfer-organize file-organize-tool" aria-label="剧集目录分类整理"
+           :class="{ 'file-organize-tool--expanded': source || visibleOperations.length }">
+    <div class="file-organize-entry-row">
+      <button type="button" ref="entry" class="btn btn-outline-secondary btn-sm file-organize-entry"
+              :disabled="!active || !selection || selectedDirectoryBusy" :aria-expanded="!!source" aria-controls="libraryOrganizeDraft"
+              aria-describedby="libraryOrganizeHint" @click="source ? closeDraft() : openDraft()">
+        <i class="bi bi-folder" aria-hidden="true"></i>
+        <span>分类整理</span>
+        <i class="bi bi-chevron-down file-organize-chevron" aria-hidden="true"></i>
+      </button>
+      <span id="libraryOrganizeHint" class="file-organize-hint text-muted" :title="selection?.source_path">
         <template v-if="selectedDirectoryBusy">已选目录的移动结果待核验</template>
-        <template v-else-if="selection">已选 {{ selection.source_path }}</template>
-        <template v-else>选择一个剧集或季目录（电脑端按住 Ctrl 或 ⌘ 点击，手机端点按目录）</template>
+        <template v-else-if="selection">已选 1 个目录</template>
+        <template v-else>选择一个剧集或季目录<span class="file-organize-shortcut">（Ctrl 或 ⌘ + 点击）</span></template>
       </span>
     </div>
 
-    <div v-for="operation in visibleOperations" :key="operation.token" class="alert small mt-2 mb-0 py-2"
-         :class="resultStatuses[operation.status].style">
-      <div role="status">
-        <strong>{{ resultStatuses[operation.status].label }}</strong> · {{ operation.source.accountName }}
-        <div class="library-organize-path">源目录 · {{ operation.source.source_path }}</div>
-        <div class="library-organize-path">目标目录 · {{ operation.target_path }}</div>
-        <div v-if="operation.message" class="library-organize-path">{{ operation.message }}</div>
-      </div>
-      <p v-if="operation.error" class="mb-0 library-organize-path" role="alert">{{ operation.error }}</p>
-      <button v-if="operation.status === 'pending'" type="button" class="btn btn-outline-secondary btn-sm mt-2"
-              :disabled="!!operation.request" @click="checkMove(operation)">
-        {{ operation.request === 'check' ? '正在核验…' : '核验移动结果' }}
-      </button>
-      <button v-else-if="operation.status !== 'moving'" type="button" class="btn btn-outline-secondary btn-sm mt-2"
-              @click="dismissResult(operation)">关闭结果</button>
-    </div>
-
-    <div v-show="source" id="libraryOrganizeDraft" class="library-organize-draft mt-2 pt-2">
+    <div v-show="source" id="libraryOrganizeDraft" class="file-organize-pane">
       <template v-if="source">
-        <p class="small mb-1">夸克账号 · {{ source.accountName }}</p>
-        <p class="small mb-2 library-organize-path">源目录 · {{ source.source_path }}</p>
-        <form class="mb-2" @submit.prevent="previewDirectory">
-          <label for="libraryOrganizeTargetRoot" class="small mb-1">目标根目录</label>
-          <input type="text" id="libraryOrganizeTargetRoot" ref="targetRoot" class="form-control form-control-sm"
-                 :value="targetRoot" :disabled="previewBusy" aria-describedby="libraryOrganizeTargetRootHelp"
-                 placeholder="例如 /media/剧集" @input="targetRoot = $event.target.value; clearPreview()">
-          <div id="libraryOrganizeTargetRootHelp" class="small text-muted mt-1 mb-2">留空时使用已保存的剧集路径模板。</div>
-          <button type="submit" class="btn btn-primary btn-sm mr-2" :disabled="previewBusy">{{ preview ? '重新预览' : '预览分类' }}</button>
-          <button type="button" class="btn btn-outline-secondary btn-sm" @click="closeDraft">关闭整理</button>
-        </form>
-        <p v-if="previewBusy" class="small text-muted mb-0" role="status">正在获取分类预览…</p>
-        <p v-if="error" class="alert alert-danger small py-2 mb-0" role="alert">{{ error }}</p>
-        <section v-if="preview" class="library-organize-draft pt-2" aria-labelledby="libraryOrganizePreviewTitle">
-          <h3 id="libraryOrganizePreviewTitle" ref="previewTitle" class="h6 mb-2" tabindex="-1">
-            分类预览 <span class="badge" :class="canMove ? 'badge-info' : 'badge-secondary'">{{ canMove ? '可移动' : '已跳过' }}</span>
-          </h3>
-          <dl class="row small mb-1">
-            <dt class="col-sm-3">识别剧名</dt><dd class="col-sm-9 library-organize-path">{{ preview.show_name || '—' }}<template v-if="preview.year">（{{ preview.year }}）</template></dd>
-            <dt class="col-sm-3">分类规则</dt><dd class="col-sm-9 library-organize-path">{{ preview.rule_name || '—' }}</dd>
-            <dt class="col-sm-3">目标根目录</dt><dd class="col-sm-9 library-organize-path">{{ preview.target_root || '—' }}</dd>
-            <dt class="col-sm-3">目标目录</dt><dd class="col-sm-9 library-organize-path">{{ preview.target_path || '—' }}</dd>
+        <dl class="file-organize-paths">
+          <dt>夸克账号</dt><dd>{{ source.accountName }}</dd>
+          <template v-if="!preview">
+            <dt>源目录</dt><dd>{{ source.source_path }}</dd>
+          </template>
+        </dl>
+        <div class="file-organize-form">
+          <div class="file-organize-field">
+            <label for="libraryOrganizeTargetRoot">目标根目录</label>
+            <div class="input-group input-group-sm file-organize-input">
+              <div class="input-group-prepend" aria-hidden="true">
+                <span class="input-group-text"><i class="bi bi-folder"></i></span>
+              </div>
+              <input id="libraryOrganizeTargetRoot" ref="targetRoot" type="text" class="form-control"
+                     :value="targetRoot" :disabled="previewBusy" aria-describedby="libraryOrganizeTargetRootHelp"
+                     placeholder="例如 /media/剧集" @input="targetRoot = $event.target.value; clearPreview()"
+                     @keydown.enter="previewOnEnter($event)">
+            </div>
+          </div>
+          <div class="file-organize-actions">
+            <button type="button" class="btn btn-primary btn-sm file-organize-action" :disabled="previewBusy"
+                    @click="previewDirectory">
+              <i class="bi bi-eye" aria-hidden="true"></i> {{ preview ? '重新预览' : '预览分类' }}
+            </button>
+            <button type="button" class="btn btn-outline-secondary btn-sm file-organize-action" @click="closeDraft">关闭整理</button>
+          </div>
+          <p id="libraryOrganizeTargetRootHelp" class="file-organize-help text-muted mb-0">留空时使用已保存的剧集路径模板。</p>
+        </div>
+        <p v-if="previewBusy" class="file-organize-status text-muted mb-0" role="status">
+          <span class="spinner-border spinner-border-sm" aria-hidden="true"></span> 正在获取分类预览…
+        </p>
+        <p v-if="error" class="alert alert-danger file-organize-note" role="alert">{{ error }}</p>
+        <section v-if="preview" class="file-organize-preview" aria-labelledby="libraryOrganizePreviewTitle">
+          <div class="file-organize-heading">
+            <h3 id="libraryOrganizePreviewTitle" ref="previewTitle" class="h6 mb-0" tabindex="-1">
+              <i class="bi bi-eye" aria-hidden="true"></i> 分类预览
+            </h3>
+            <span class="badge badge-pill" :class="canMove ? 'badge-info' : 'badge-secondary'">{{ canMove ? '可移动' : '已跳过' }}</span>
+          </div>
+          <dl class="file-organize-paths">
+            <dt>源目录</dt><dd>{{ source.source_path }}</dd>
+            <dt>目标目录</dt><dd class="file-organize-target">{{ preview.target_path || '—' }}</dd>
+            <dt>目标根目录</dt><dd>{{ preview.target_root || '—' }}</dd>
+            <dt>识别剧名</dt><dd>{{ preview.show_name || '—' }}<template v-if="preview.year">（{{ preview.year }}）</template></dd>
+            <dt>分类规则</dt><dd>{{ preview.rule_name || '—' }}</dd>
           </dl>
-          <p v-if="preview.message || !canMove" class="small mb-2 library-organize-path">{{ preview.message || '当前目录无法分类移动。' }}</p>
+          <p v-if="preview.message || !canMove" class="mb-0">{{ preview.message || '当前目录无法分类移动。' }}</p>
           <template v-if="canMove">
-            <label class="d-block small mb-2">
-              <input v-model="confirmed" type="checkbox"> 我已核对源目录和目标目录，同意移动这一个目录及其内容
+            <label class="file-organize-check mb-0">
+              <input v-model="confirmed" type="checkbox">
+              <span>我已核对源目录和目标目录，同意移动这一个目录及其内容</span>
             </label>
-            <button type="button" class="btn btn-danger btn-sm" :disabled="!confirmed" @click="moveDirectory">确认移动目录</button>
+            <div class="file-organize-actions">
+              <button type="button" class="btn btn-danger btn-sm file-organize-action" :disabled="!confirmed" @click="moveDirectory">
+                <i class="bi bi-arrow-right" aria-hidden="true"></i> 确认移动目录
+              </button>
+            </div>
           </template>
         </section>
       </template>
     </div>
+
+    <div v-if="visibleOperations.length" class="file-organize-pane">
+      <div v-for="operation in visibleOperations" :key="operation.token" class="alert file-organize-note"
+           :class="resultStatuses[operation.status].style">
+        <div role="status">
+          <div class="file-organize-heading">
+            <span v-if="operation.status === 'moving' || operation.request === 'check'" class="spinner-border spinner-border-sm" aria-hidden="true"></span>
+            <i v-else-if="operation.status === 'moved'" class="bi bi-check-circle-fill" aria-hidden="true"></i>
+            <i v-else-if="operation.status === 'pending'" class="bi bi-clock-history" aria-hidden="true"></i>
+            <i v-else class="bi bi-exclamation-circle" aria-hidden="true"></i>
+            <strong>{{ operation.request === 'check' ? '正在核验移动结果…' : resultStatuses[operation.status].label }}</strong>
+            <span>{{ operation.source.accountName }}</span>
+          </div>
+          <dl class="file-organize-paths mt-1">
+            <dt>源目录</dt><dd>{{ operation.source.source_path }}</dd>
+            <dt>目标目录</dt><dd class="file-organize-target">{{ operation.target_path }}</dd>
+          </dl>
+          <p v-if="operation.message" class="mt-1 mb-0">{{ operation.message }}</p>
+        </div>
+        <p v-if="operation.error" class="mt-1 mb-0" role="alert">{{ operation.error }}</p>
+        <button v-if="operation.status === 'pending'" type="button" class="btn btn-outline-secondary btn-sm file-organize-action mt-2"
+                :disabled="!!operation.request" @click="checkMove(operation)">
+          {{ operation.request === 'check' ? '正在核验…' : '核验移动结果' }}
+        </button>
+        <button v-else-if="operation.status !== 'moving'" type="button" class="btn btn-outline-secondary btn-sm file-organize-action mt-2"
+                @click="dismissResult(operation)">关闭结果</button>
+      </div>
+    </div>
   </section>
 </template>
-
-<style scoped>
-.library-transfer-organize { border: 1px solid var(--glass-border); }
-.library-organize-bar { gap: .5rem .75rem; }
-.library-organize-draft { border-top: 1px solid var(--glass-border); }
-.library-organize-path { min-width: 0; overflow-wrap: anywhere; }
-</style>

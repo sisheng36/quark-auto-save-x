@@ -1,5 +1,6 @@
 <script>
 import ClassificationOptionPicker from './ClassificationOptionPicker.vue';
+import FilterSelect from './FilterSelect.vue';
 
 const COUNTRY_CODES = 'AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW';
 const commonCountries = ['CN', 'HK', 'MO', 'TW', 'US', 'JP', 'KR', 'GB', 'FR', 'DE', 'IT', 'ES', 'IN', 'TH', 'SG'];
@@ -21,14 +22,20 @@ const genres = [
   [10759, '动作与冒险'], [10762, '儿童'], [10763, '新闻'], [10764, '真人秀'], [10765, '科幻与奇幻'],
   [10766, '肥皂剧'], [10767, '脱口秀'], [10768, '战争与政治']
 ].map(([value, label]) => ({ value, text: label + ' (' + value + ')' }));
+const mediaTypes = [
+  { value: 'all', text: '全部' }, { value: 'movie', text: '电影' }, { value: 'tv', text: '剧集' }
+];
+const matchModes = [
+  { value: 'and', text: '满足每组条件' }, { value: 'or', text: '满足任意一组' }
+];
 let fallbackId = 0;
 
 export default {
-  components: { ClassificationOptionPicker },
+  components: { ClassificationOptionPicker, FilterSelect },
   props: { modelValue: { type: Object, required: true } },
   emits: ['update:modelValue'],
   data() {
-    return { countries, languages, genres, newRuleId: null };
+    return { countries, languages, genres, mediaTypes, matchModes, newRuleId: null };
   },
   methods: {
     parseCountry(value) {
@@ -78,51 +85,130 @@ export default {
 </script>
 
 <template>
-  <section class="border rounded p-3 mt-3 mb-3" aria-labelledby="transferClassificationTitle">
-    <h3 id="transferClassificationTitle" class="h5 mb-2">夸克转存 TMDB 分类</h3>
-    <div class="custom-control custom-switch mb-2">
-      <input id="transferClassificationEnabled" type="checkbox" class="custom-control-input"
-             :checked="modelValue.enabled" @change="$emit('update:modelValue', { ...modelValue, enabled: $event.target.checked })">
-      <label for="transferClassificationEnabled" class="custom-control-label">启用自动分类</label>
+  <section class="transfer-classification-settings" aria-labelledby="transferClassificationTitle">
+    <div class="settings-header mb-2">
+      <h3 id="transferClassificationTitle" class="h6 mb-0">夸克转存 TMDB 分类</h3>
+      <div class="form-check">
+        <input id="transferClassificationEnabled" type="checkbox" class="form-check-input"
+               :checked="modelValue.enabled" @change="$emit('update:modelValue', { ...modelValue, enabled: $event.target.checked })">
+        <label for="transferClassificationEnabled" class="form-check-label">启用自动分类</label>
+      </div>
     </div>
-    <p class="small text-muted mb-2">按 TMDB 信息匹配规则，首条匹配的规则名称用作分类目录。优先级数值越小越先匹配，相同数值按列表顺序。</p>
-    <p class="small text-muted mb-3">已锁定的任务要更改原保存路径才会切换实际目录，旧文件仍在原处。</p>
+    <p class="small text-muted mb-2">按 TMDB 信息匹配规则，首条匹配的规则名称用作分类目录。优先级数值越小越先匹配，同级按列表顺序。</p>
+    <p class="small text-muted mb-3">更改原保存路径可解除目录锁定，旧文件仍留在原处。</p>
+
     <p v-if="!modelValue.rules.length" class="small text-muted mb-2">尚未配置分类规则</p>
-    <details v-for="(rule, index) in modelValue.rules" :key="rule.id" class="border rounded p-2 mb-2" :open="newRuleId === rule.id || undefined">
-      <summary class="mb-2">{{ rule.name || '新规则' }} · {{ rule.enabled ? '启用' : '停用' }} · 优先级 {{ rule.priority }}</summary>
-      <div class="d-flex flex-wrap justify-content-between align-items-center mb-2">
-        <label class="mb-1"><input type="checkbox" :checked="rule.enabled" @change="updateRule(index, 'enabled', $event.target.checked)"> 启用此规则</label>
-        <div class="btn-group btn-group-sm mb-1" role="group" aria-label="调整规则顺序或删除">
-          <button type="button" class="btn btn-outline-secondary" :disabled="index === 0" @click="moveRule(index, -1)" title="上移" aria-label="上移"><i class="bi bi-arrow-up" aria-hidden="true"></i></button>
-          <button type="button" class="btn btn-outline-secondary" :disabled="index + 1 === modelValue.rules.length" @click="moveRule(index, 1)" title="下移" aria-label="下移"><i class="bi bi-arrow-down" aria-hidden="true"></i></button>
-          <button type="button" class="btn btn-outline-danger" @click="removeRule(index)">删除</button>
+    <div v-else class="rule-list mb-2">
+      <details v-for="(rule, index) in modelValue.rules" :key="rule.id" class="classification-rule" :open="newRuleId === rule.id || undefined">
+        <summary class="rule-toggle">
+          <i class="bi bi-chevron-right" aria-hidden="true"></i>
+          <span class="rule-name">{{ rule.name || '新规则' }}</span>
+          <span class="badge" :class="rule.enabled ? 'badge-light' : 'badge-secondary'">{{ rule.enabled ? '启用' : '停用' }}</span>
+          <span class="text-muted small">优先级 {{ rule.priority }}</span>
+        </summary>
+        <div class="rule-editor">
+          <div class="settings-header mb-3">
+            <label class="form-check mb-0">
+              <input class="form-check-input" type="checkbox" :checked="rule.enabled" @change="updateRule(index, 'enabled', $event.target.checked)">
+              启用此规则
+            </label>
+            <div class="btn-group btn-group-sm" role="group" aria-label="调整规则顺序或删除">
+              <button type="button" class="btn btn-outline-secondary" :disabled="index === 0" @click="moveRule(index, -1)" title="上移" aria-label="上移"><i class="bi bi-arrow-up" aria-hidden="true"></i></button>
+              <button type="button" class="btn btn-outline-secondary" :disabled="index + 1 === modelValue.rules.length" @click="moveRule(index, 1)" title="下移" aria-label="下移"><i class="bi bi-arrow-down" aria-hidden="true"></i></button>
+              <button type="button" class="btn btn-outline-danger text-danger" @click="removeRule(index)"><i class="bi bi-trash3 mr-1" aria-hidden="true"></i>删除</button>
+            </div>
+          </div>
+          <div class="form-row mb-2">
+            <label class="task-field col-sm-8 col-lg-4 mb-2">
+              <span class="col-form-label">规则名称 / 分类目录</span>
+              <input class="form-control" type="text" placeholder="例如：华语剧集" :value="rule.name" @input="updateRule(index, 'name', $event.target.value)">
+            </label>
+            <label class="task-field col-sm-4 col-lg-2 mb-2">
+              <span class="col-form-label">优先级</span>
+              <input class="form-control" type="number" step="1" :value="rule.priority" @input="updateRule(index, 'priority', $event.target.value === '' ? '' : $event.target.valueAsNumber)">
+            </label>
+            <label class="task-field col-sm-6 col-lg-3 mb-2">
+              <span class="col-form-label">媒体类型</span>
+              <FilterSelect :options="mediaTypes" :model-value="rule.media_type" @update:model-value="updateRule(index, 'media_type', $event)" />
+            </label>
+            <label class="task-field col-sm-6 col-lg-3 mb-2">
+              <span class="col-form-label">条件组合</span>
+              <FilterSelect :options="matchModes" :model-value="rule.match_mode" @update:model-value="updateRule(index, 'match_mode', $event)" />
+            </label>
+          </div>
+          <div class="rule-conditions mb-2">
+            <ClassificationOptionPicker label="国家 / 地区" :values="rule.countries" :options="countries" :parse-code="parseCountry" code-hint="ISO 代码，例如 CN" @change="updateRule(index, 'countries', $event)" />
+            <ClassificationOptionPicker label="原始语言" :values="rule.languages" :options="languages" :parse-code="parseLanguage" code-hint="TMDB 代码，例如 zh" @change="updateRule(index, 'languages', $event)" />
+            <ClassificationOptionPicker label="类型 / 风格" :values="rule.genres" :options="genres" :parse-code="parseGenre" code-hint="TMDB 类型 ID，例如 16" @change="updateRule(index, 'genres', $event)" />
+          </div>
+          <small :class="needsCriteria(rule) ? 'text-danger' : 'text-muted'">{{ needsCriteria(rule) ? '媒体类型为全部时，至少填写一组条件。' : '每组可填多个值，匹配组内任意一项即可。' }}</small>
         </div>
-      </div>
-      <div class="form-row">
-        <label class="form-group col-md-5 mb-2">规则名称 / 分类目录
-          <input class="form-control form-control-sm" type="text" placeholder="例如：华语剧集" :value="rule.name" @input="updateRule(index, 'name', $event.target.value)">
-        </label>
-        <label class="form-group col-md-2 mb-2">优先级
-          <input class="form-control form-control-sm" type="number" step="1" :value="rule.priority" @input="updateRule(index, 'priority', $event.target.value === '' ? '' : $event.target.valueAsNumber)">
-        </label>
-        <label class="form-group col-md-2 mb-2">媒体类型
-          <select class="custom-select custom-select-sm" :value="rule.media_type" @change="updateRule(index, 'media_type', $event.target.value)">
-            <option value="all">全部</option><option value="movie">电影</option><option value="tv">剧集</option>
-          </select>
-        </label>
-        <label class="form-group col-md-3 mb-2">条件组合
-          <select class="custom-select custom-select-sm" :value="rule.match_mode" @change="updateRule(index, 'match_mode', $event.target.value)">
-            <option value="and">满足每组条件</option><option value="or">满足任意一组</option>
-          </select>
-        </label>
-      </div>
-      <div class="form-row">
-        <div class="col-md-4"><classification-option-picker label="国家 / 地区" :values="rule.countries" :options="countries" :parse-code="parseCountry" code-hint="ISO 代码，例如 CN" @change="updateRule(index, 'countries', $event)" /></div>
-        <div class="col-md-4"><classification-option-picker label="原始语言" :values="rule.languages" :options="languages" :parse-code="parseLanguage" code-hint="TMDB 代码，例如 zh" @change="updateRule(index, 'languages', $event)" /></div>
-        <div class="col-md-4"><classification-option-picker label="类型 / 风格" :values="rule.genres" :options="genres" :parse-code="parseGenre" code-hint="TMDB 类型 ID，例如 16" @change="updateRule(index, 'genres', $event)" /></div>
-      </div>
-      <small :class="needsCriteria(rule) ? 'text-danger' : 'text-muted'">{{ needsCriteria(rule) ? '媒体类型为全部时，至少填写一组条件。' : '每组可填多个值，匹配组内任意一项即可。' }}</small>
-    </details>
-    <button type="button" class="btn btn-outline-primary btn-sm" @click="addRule"><i class="bi bi-plus-lg" aria-hidden="true"></i> 添加规则</button>
+      </details>
+    </div>
+    <button type="button" class="btn btn-outline-primary btn-sm" @click="addRule"><i class="bi bi-plus-lg mr-1" aria-hidden="true"></i>添加规则</button>
   </section>
 </template>
+
+<style scoped>
+.settings-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.rule-list {
+  border-top: 1px solid var(--glass-border);
+}
+
+.classification-rule {
+  border-bottom: 1px solid var(--glass-border);
+}
+
+.rule-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px;
+  border-radius: var(--control-radius-sm);
+  cursor: pointer;
+  list-style: none;
+}
+
+.rule-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.rule-toggle:hover {
+  background-color: var(--glass-bg);
+}
+
+.rule-toggle > i {
+  color: var(--text-secondary);
+  font-size: var(--control-font-size-sm);
+}
+
+.classification-rule[open] > .rule-toggle > i {
+  transform: rotate(90deg);
+}
+
+.rule-name {
+  flex: 1 1 8rem;
+  min-width: 0;
+  font-size: var(--control-font-size);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.rule-editor {
+  padding: 8px 8px 12px;
+}
+
+.rule-conditions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 12px;
+}
+</style>

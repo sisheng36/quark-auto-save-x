@@ -1,7 +1,15 @@
 <script>
+import FilterSelect from './FilterSelect.vue';
 import { isValidClassificationRoot, normalizeTaskPath, transferDestinationReasons } from './transferClassification.js';
 
+const modes = [
+  { value: 'auto', text: '自动（继承全局）' },
+  { value: 'fixed', text: '固定原保存路径' }
+];
+
 export default {
+  components: { FilterSelect },
+  data() { return { modes }; },
   props: {
     modelValue: { type: Object, default: undefined },
     originalPath: { type: String, default: '' },
@@ -38,31 +46,50 @@ export default {
 </script>
 
 <template>
-  <div class="border rounded p-2">
-    <div class="form-row">
-      <label class="col-md-4 mb-2">转存分类模式
-        <select class="custom-select custom-select-sm" :value="mode" @change="update($event.target.value, root)">
-          <option value="auto">自动（继承全局）</option>
-          <option value="fixed">固定原保存路径</option>
-        </select>
+  <div class="task-form-grid">
+    <label class="task-field mb-0">
+      <span class="col-form-label">转存分类模式</span>
+      <FilterSelect :options="modes" :model-value="mode" @update:model-value="update($event, root)" />
+    </label>
+    <div v-if="mode === 'auto'" class="task-field">
+      <label class="d-block mb-0">
+        <span class="col-form-label">分类根目录</span>
+        <input type="text" class="form-control" :class="{ 'is-invalid': !validRoot }" :value="root"
+               :aria-invalid="!validRoot || undefined" placeholder="留空从模板推断，例如 /影视/剧集"
+               @input="update(mode, $event.target.value)" @blur="normalizeRoot">
       </label>
-      <label v-if="mode === 'auto'" class="col-md-8 mb-2">分类根目录
-        <input type="text" class="form-control form-control-sm" :class="{ 'is-invalid': !validRoot }" :value="root"
-               placeholder="留空从模板推断，例如 /影视/剧集" @input="update(mode, $event.target.value)" @blur="normalizeRoot">
-        <small v-if="!validRoot" class="text-danger">请填写原保存路径或其任一上级目录。</small>
-      </label>
+      <small v-if="!validRoot" class="text-danger d-block mt-1" role="status">请填写原保存路径或其任一上级目录。</small>
     </div>
-    <div class="text-break">
-      <strong>实际转存目录</strong>
-      <span v-if="destination" class="badge badge-light ml-1">{{ ['disabled', 'fixed'].includes(destination.reason) ? '沿用原路径' : '已锁定' }}</span>
-      <span class="ml-1">{{ destination ? destination.effective_save_path : '待判定' }}</span>
-    </div>
-    <div class="small text-muted" aria-live="polite">{{ destinationText }}</div>
-    <small v-if="!draft" class="text-muted d-block">更改原保存路径会切换实际目录，旧文件仍留在原处。</small>
-    <div v-if="!draft" class="mt-2">
-      <button type="button" class="btn btn-sm btn-outline-secondary mr-1 mb-1" :disabled="!destination" @click="$emit('browse')"><i class="bi bi-folder2-open" aria-hidden="true"></i> 浏览实际目录</button>
-      <button type="button" class="btn btn-sm btn-outline-secondary mr-1 mb-1" :disabled="!destination || destination.effective_save_path === '/'" @click="$emit('rename')">批量命名</button>
-      <button type="button" class="btn btn-sm btn-outline-danger mb-1" :disabled="!destination || destination.effective_save_path === '/'" @click="$emit('reset')">重置实际目录</button>
+    <div class="task-field task-field-full">
+      <div class="destination-heading">
+        <span class="col-form-label mb-0">实际转存目录</span>
+        <span v-if="destination" class="badge"
+              :class="['disabled', 'fixed'].includes(destination.reason) ? 'badge-secondary' : 'badge-light'">
+          {{ ['disabled', 'fixed'].includes(destination.reason) ? '沿用原路径' : '已锁定' }}
+        </span>
+      </div>
+      <p v-if="destination" class="destination-path mb-1">{{ destination.effective_save_path }}</p>
+      <div class="destination-path small text-muted" aria-live="polite">{{ destinationText }}</div>
+      <small v-if="!draft" class="text-muted d-block">更改原保存路径会切换实际目录，旧文件仍留在原处。</small>
+      <div v-if="!draft" class="file-manager-action-btns mt-2">
+        <button type="button" class="btn btn-sm btn-outline-secondary" :disabled="!destination" @click="$emit('browse')"><i class="bi bi-folder mr-1" aria-hidden="true"></i>浏览实际目录</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary" :disabled="!destination || destination.effective_save_path === '/'" @click="$emit('rename')"><i class="bi bi-pencil mr-1" aria-hidden="true"></i>批量命名</button>
+        <button type="button" class="btn btn-sm btn-outline-danger text-danger" :disabled="!destination || destination.effective_save_path === '/'" @click="$emit('reset')"><i class="bi bi-arrow-clockwise mr-1" aria-hidden="true"></i>重置实际目录</button>
+      </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.destination-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.destination-path {
+  overflow-wrap: anywhere;
+}
+</style>

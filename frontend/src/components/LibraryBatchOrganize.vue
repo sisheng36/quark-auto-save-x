@@ -1,20 +1,20 @@
 <script>
 const endpoint = '/api/transfer_organize/library';
 const groupSize = 4;
-const statusLabels = {
-  previewing: '待预览',
-  preview_failed: '预览失败',
-  ready: '可移动',
-  skipped: '已跳过',
-  omitted: '未选择',
-  queued: '等待移动',
-  moving: '正在移动…',
-  moved: '已移动',
-  pending: '待核验',
-  conflict: '目录冲突',
-  missing: '找不到目录',
-  rejected: '移动失败',
-  unverifiable: '无法继续核验'
+const rowStatuses = {
+  previewing: { label: '待预览', badge: 'badge-secondary' },
+  preview_failed: { label: '预览失败', badge: 'badge-danger' },
+  ready: { label: '可移动', badge: 'badge-info' },
+  skipped: { label: '已跳过', badge: 'badge-secondary' },
+  omitted: { label: '未选择', badge: 'badge-secondary' },
+  queued: { label: '等待移动', badge: 'badge-secondary' },
+  moving: { label: '正在移动…', badge: 'badge-info' },
+  moved: { label: '已移动', badge: 'badge-success' },
+  pending: { label: '待核验', badge: 'badge-warning' },
+  conflict: { label: '目录冲突', badge: 'badge-warning' },
+  missing: { label: '找不到目录', badge: 'badge-warning' },
+  rejected: { label: '移动失败', badge: 'badge-danger' },
+  unverifiable: { label: '无法继续核验', badge: 'badge-warning' }
 };
 
 function directoryKey(directory) {
@@ -77,7 +77,7 @@ export default {
   },
   emits: ['changed'],
   data() {
-    return { statusLabels, nextId: 0, draft: null, batches: [], previewBusy: false };
+    return { rowStatuses, nextId: 0, draft: null, batches: [], previewBusy: false };
   },
   computed: {
     currentDirectoryKey() {
@@ -127,6 +127,12 @@ export default {
       draft.rows = null;
       draft.error = '';
       draft.confirmed = false;
+    },
+    previewOnEnter(event, draft) {
+      if (event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void this.previewDirectories(draft);
     },
     async previewDirectories(draft) {
       if (this.draft !== draft || !this.draftIsCurrent || this.previewBusy) return;
@@ -249,82 +255,132 @@ export default {
 </script>
 
 <template>
-  <section class="library-batch-organize rounded px-3 py-2 mb-3" aria-label="批量分类整理">
-    <div class="library-batch-actions d-flex align-items-center flex-wrap">
-      <button type="button" ref="entry" class="btn btn-outline-primary btn-sm"
+  <section class="library-batch-organize file-organize-tool" aria-label="批量分类整理"
+           :class="{ 'file-organize-tool--expanded': visiblePanels.length }">
+    <div class="file-organize-entry-row">
+      <button type="button" ref="entry" class="btn btn-outline-secondary btn-sm file-organize-entry"
               :disabled="!active || !directory" :aria-expanded="draftIsCurrent"
               :aria-controls="draftIsCurrent ? 'libraryBatchDraft' : undefined"
-              @click="draftIsCurrent ? closeDraft() : openDraft()">批量分类整理</button>
-      <span class="small text-muted">整理当前目录下的所有直接子目录</span>
+              title="整理当前目录下的所有直接子目录" aria-describedby="libraryBatchOrganizeHint"
+              @click="draftIsCurrent ? closeDraft() : openDraft()">
+        <i class="bi bi-hdd-stack" aria-hidden="true"></i>
+        <span>批量分类整理</span>
+        <i class="bi bi-chevron-down file-organize-chevron" aria-hidden="true"></i>
+      </button>
+      <span id="libraryBatchOrganizeHint" :class="directory ? 'sr-only' : 'file-organize-hint text-muted'">
+        {{ directory ? '整理当前目录下的所有直接子目录' : '等待读取当前目录' }}
+      </span>
     </div>
 
     <div v-for="panel in visiblePanels" :key="panel.id" :id="panel.isBatch ? undefined : 'libraryBatchDraft'"
-         class="library-batch-panel mt-2 pt-2">
-      <p class="small mb-1">夸克账号 · {{ panel.source.accountName }}</p>
-      <p class="small mb-2 library-batch-path">源目录 · {{ panel.source.source_path }}</p>
-      <form v-if="!panel.isBatch" class="mb-2" @submit.prevent="previewDirectories(panel)">
-        <label for="libraryBatchTargetRoot" class="small mb-1">目标根目录</label>
-        <input id="libraryBatchTargetRoot" ref="targetRoot" type="text" class="form-control form-control-sm"
-               :value="panel.targetRoot" :disabled="panel.busy" aria-describedby="libraryBatchTargetRootHelp"
-               placeholder="例如 /media/剧集" @input="setTargetRoot(panel, $event.target.value)">
-        <div id="libraryBatchTargetRootHelp" class="small text-muted mt-1 mb-2">留空时使用已保存的剧集路径模板。</div>
-        <button type="submit" class="btn btn-primary btn-sm mr-2" :disabled="previewBusy">
-          {{ panel.rows ? '重新预览' : '预览分类' }}
-        </button>
-        <button type="button" class="btn btn-outline-secondary btn-sm" @click="closeDraft">关闭整理</button>
-      </form>
+         class="file-organize-pane">
+      <dl class="file-organize-paths">
+        <dt>夸克账号</dt><dd>{{ panel.source.accountName }}</dd>
+        <dt>源目录</dt><dd>{{ panel.source.source_path }}</dd>
+      </dl>
+      <template v-if="!panel.isBatch">
+        <p class="text-muted mb-0">按当前分类规则整理此目录下的所有直接子目录。</p>
+        <div class="file-organize-form">
+          <div class="file-organize-field">
+            <label for="libraryBatchTargetRoot">目标根目录</label>
+            <div class="input-group input-group-sm file-organize-input">
+              <div class="input-group-prepend" aria-hidden="true">
+                <span class="input-group-text"><i class="bi bi-folder"></i></span>
+              </div>
+              <input id="libraryBatchTargetRoot" ref="targetRoot" type="text" class="form-control"
+                     :value="panel.targetRoot" :disabled="panel.busy" aria-describedby="libraryBatchTargetRootHelp"
+                     placeholder="例如 /media/剧集" @input="setTargetRoot(panel, $event.target.value)"
+                     @keydown.enter="previewOnEnter($event, panel)">
+            </div>
+          </div>
+          <div class="file-organize-actions">
+            <button type="button" class="btn btn-primary btn-sm file-organize-action" :disabled="previewBusy"
+                    @click="previewDirectories(panel)">
+              <i class="bi bi-eye" aria-hidden="true"></i> {{ panel.rows ? '重新预览' : '预览分类' }}
+            </button>
+            <button type="button" class="btn btn-outline-secondary btn-sm file-organize-action" @click="closeDraft">关闭整理</button>
+          </div>
+          <p id="libraryBatchTargetRootHelp" class="file-organize-help text-muted mb-0">留空时使用已保存的剧集路径模板。</p>
+        </div>
+      </template>
 
-      <p v-if="panel.error" class="alert alert-danger small py-2 mb-2" role="alert">{{ panel.error }}</p>
-      <p v-if="panel.busy" class="small mb-2" role="status">
+      <p v-if="panel.error" class="alert alert-danger file-organize-note" role="alert">{{ panel.error }}</p>
+      <p v-if="panel.busy" class="file-organize-status text-muted mb-0" role="status">
+        <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
         {{ panel.rows ? '已预览 ' + panel.completed + ' / ' + panel.rows.length + ' 个目录' : '正在扫描所有直接子目录…' }}
       </p>
-      <p v-else-if="!panel.isBatch && previewBusy" class="small mb-2" role="status">正在等待上一次预览结束…</p>
-      <p v-else-if="panel.rows && !panel.rows.length" class="small mb-2" role="status">当前目录没有直接子目录。</p>
-      <p v-else-if="panel.isBatch" class="small mb-2" role="status">
+      <p v-else-if="!panel.isBatch && previewBusy" class="text-muted mb-0" role="status">正在等待上一次预览结束…</p>
+      <p v-else-if="panel.rows && !panel.rows.length" class="text-muted mb-0" role="status">当前目录没有直接子目录。</p>
+      <p v-else-if="panel.isBatch" class="file-organize-status mb-0" role="status">
         <template v-if="panel.action">
+          <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
           <strong>{{ panel.action === 'move' ? '移动' : '核验' }}进度 {{ panel.completed }} / {{ panel.total }}</strong>
-          <span v-if="panel.action === 'move'"> · 请保持页面打开</span>
+          <span v-if="panel.action === 'move'" class="text-muted"> · 请保持页面打开</span>
         </template>
-        <strong v-else>已移动 {{ countStatus(panel, 'moved') }} 个 · 待核验 {{ countStatus(panel, 'pending') }} 个</strong>
+        <template v-else>
+          <span class="badge badge-pill badge-success">已移动 {{ countStatus(panel, 'moved') }} 个</span>
+          <span class="badge badge-pill" :class="countStatus(panel, 'pending') ? 'badge-warning' : 'badge-secondary'">
+            待核验 {{ countStatus(panel, 'pending') }} 个
+          </span>
+        </template>
       </p>
-      <p v-else-if="panel.rows?.length" class="small mb-2" role="status">已预览 {{ panel.rows.length }} 个目录，已选 {{ selectedRows.length }} 个</p>
+      <p v-else-if="panel.rows?.length" class="file-organize-status text-muted mb-0" role="status">
+        已预览 {{ panel.rows.length }} 个目录
+        <span class="badge badge-pill badge-info">已选 {{ selectedRows.length }} 个</span>
+      </p>
+      <div v-if="panel.action || (panel.busy && panel.rows?.length)" class="progress file-organize-progress" role="progressbar"
+           :aria-label="panel.action === 'move' ? '移动目录进度' : panel.action === 'check' ? '核验目录进度' : '预览目录进度'"
+           aria-valuemin="0" :aria-valuenow="panel.completed" :aria-valuemax="panel.action ? panel.total : panel.rows.length">
+        <div class="progress-bar" :style="{ width: (panel.completed / (panel.action ? panel.total : panel.rows.length)) * 100 + '%' }"></div>
+      </div>
 
-      <ul v-if="panel.rows?.length" class="library-batch-list list-unstyled small mb-2 pr-2" aria-label="目录整理结果" tabindex="0">
-        <li v-for="row in panel.rows" :key="row.source_fid" class="library-batch-row py-2 library-batch-path">
-          <label v-if="row.status === 'ready'" class="d-block mb-0">
-            <input v-model="row.selected" type="checkbox" :disabled="panel.busy" @change="panel.confirmed = false">
-            {{ row.source_path }}
-          </label>
-          <div v-else>{{ row.source_path }}</div>
-          <div v-if="row.target_path" class="text-muted">目标目录 · {{ row.target_path }}</div>
-          <div v-if="row.show_name || row.rule_name" class="text-muted">
-            {{ row.show_name }}<template v-if="row.year">（{{ row.year }}）</template><template v-if="row.rule_name"> · {{ row.rule_name }}</template>
-          </div>
-          <div><strong>{{ statusLabels[row.status] }}</strong><template v-if="row.message"> · {{ row.message }}</template></div>
-        </li>
-      </ul>
+      <div v-if="panel.rows?.length" class="file-organize-scroll" role="region" aria-label="目录整理结果" tabindex="0">
+        <table class="table table-sm table-hover file-organize-table mb-0" aria-label="目录整理结果">
+          <thead>
+            <tr><th scope="col">目录</th><th scope="col" class="file-organize-status-column">状态</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in panel.rows" :key="row.source_fid" class="library-batch-row"
+                :class="{ 'file-organize-selected': row.status === 'ready' && row.selected }">
+              <td>
+                <label v-if="row.status === 'ready'" class="file-organize-check mb-0">
+                  <input v-model="row.selected" type="checkbox" :disabled="panel.busy" @change="panel.confirmed = false">
+                  <span>{{ row.source_path }}</span>
+                </label>
+                <div v-else><i class="bi bi-folder" aria-hidden="true"></i> {{ row.source_path }}</div>
+                <div v-if="row.target_path" class="text-muted mt-1">目标目录 · {{ row.target_path }}</div>
+                <div v-if="row.show_name || row.rule_name" class="text-muted">
+                  {{ row.show_name }}<template v-if="row.year">（{{ row.year }}）</template><template v-if="row.rule_name"> · {{ row.rule_name }}</template>
+                </div>
+              </td>
+              <td>
+                <span class="badge badge-pill" :class="rowStatuses[row.status].badge">{{ rowStatuses[row.status].label }}</span>
+                <div v-if="row.message" class="mt-1">{{ row.message }}</div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
-      <template v-if="panel.isBatch && !panel.action">
-        <button v-if="countStatus(panel, 'pending')" type="button" class="btn btn-outline-secondary btn-sm"
-                :disabled="operationBusy" @click="checkBatch(panel)">统一核验待定结果</button>
-        <button v-else type="button" class="btn btn-outline-secondary btn-sm" @click="closeBatch(panel)">关闭结果</button>
-      </template>
+      <div v-if="panel.isBatch && !panel.action" class="file-organize-actions">
+        <button v-if="countStatus(panel, 'pending')" type="button" class="btn btn-outline-primary btn-sm file-organize-action"
+                :disabled="operationBusy" @click="checkBatch(panel)">
+          <i class="bi bi-clock-history" aria-hidden="true"></i> 统一核验待定结果
+        </button>
+        <button v-else type="button" class="btn btn-outline-secondary btn-sm file-organize-action" @click="closeBatch(panel)">关闭结果</button>
+      </div>
       <template v-else-if="!panel.isBatch && !panel.busy && selectedRows.length">
-        <label class="d-block small mb-2">
+        <label class="file-organize-check mb-0">
           <input v-model="panel.confirmed" type="checkbox" :disabled="!canMove">
-          我已核对源目录和目标目录，同意移动选中的 {{ selectedRows.length }} 个目录及其内容
+          <span>我已核对源目录和目标目录，同意移动选中的 {{ selectedRows.length }} 个目录及其内容</span>
         </label>
-        <button type="button" class="btn btn-danger btn-sm" :disabled="!canMove || !panel.confirmed"
-                @click="moveSelected(panel)">确认移动 {{ selectedRows.length }} 个目录</button>
+        <div class="file-organize-actions">
+          <button type="button" class="btn btn-danger btn-sm file-organize-action" :disabled="!canMove || !panel.confirmed"
+                  @click="moveSelected(panel)">
+            <i class="bi bi-arrow-right" aria-hidden="true"></i> 确认移动 {{ selectedRows.length }} 个目录
+          </button>
+        </div>
       </template>
     </div>
   </section>
 </template>
-
-<style scoped>
-.library-batch-organize { border: 1px solid var(--glass-border); }
-.library-batch-actions { gap: .5rem .75rem; }
-.library-batch-panel, .library-batch-row + .library-batch-row { border-top: 1px solid var(--glass-border); }
-.library-batch-list { max-height: 20rem; overflow: auto; }
-.library-batch-path { min-width: 0; overflow-wrap: anywhere; }
-</style>
