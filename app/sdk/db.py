@@ -919,6 +919,23 @@ class CalendarDB:
         )
         ''')
 
+        # feiniu_items（飞牛影视媒体库本地缓存，用于影视发现入库状态匹配）
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS feiniu_items (
+            feiniu_id TEXT PRIMARY KEY,
+            name TEXT,
+            original_title TEXT,
+            year TEXT,
+            item_type TEXT,
+            provider_tmdb TEXT,
+            provider_imdb TEXT,
+            provider_tvdb TEXT,
+            season_numbers TEXT,
+            season_checked_at INTEGER DEFAULT 0,
+            last_updated INTEGER
+        )
+        ''')
+
         # 豆瓣条目 IMDb 缓存（影视发现页按豆瓣 subject id 查 IMDb ID，用于入库比对）
         cursor.execute('''
         CREATE TABLE IF NOT EXISTS douban_imdb_cache (
@@ -2436,6 +2453,81 @@ class CalendarDB:
             r.get('series_emby_id', ''), r.get('season_number'), r.get('last_updated', 0),
         ) for r in rows])
         self.conn.commit()
+
+    # ==================== feiniu_items ====================
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def upsert_feiniu_items_batch(self, items: list):
+        """批量写入飞牛影视媒体条目，items 为 dict 列表"""
+        if not items:
+            return
+        cursor = self.conn.cursor()
+        rows = [(
+            it.get('feiniu_id', ''), it.get('name', ''), it.get('original_title', ''),
+            it.get('year', ''), it.get('item_type', ''), it.get('provider_tmdb', ''),
+            it.get('provider_imdb', ''), it.get('provider_tvdb', ''),
+            it.get('season_numbers', ''), int(it.get('season_checked_at') or 0),
+            int(it.get('last_updated') or 0),
+        ) for it in items]
+        cursor.executemany('''
+        INSERT INTO feiniu_items (feiniu_id, name, original_title, year, item_type,
+            provider_tmdb, provider_imdb, provider_tvdb, season_numbers,
+            season_checked_at, last_updated)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(feiniu_id) DO UPDATE SET
+            name=excluded.name,
+            original_title=excluded.original_title,
+            year=excluded.year,
+            item_type=excluded.item_type,
+            provider_tmdb=excluded.provider_tmdb,
+            provider_imdb=excluded.provider_imdb,
+            provider_tvdb=excluded.provider_tvdb,
+            season_numbers=excluded.season_numbers,
+            season_checked_at=excluded.season_checked_at,
+            last_updated=excluded.last_updated
+        ''', rows)
+        self.conn.commit()
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def clear_feiniu_items(self):
+        """清空 feiniu_items 表（全量拉取前调用）"""
+        cursor = self.conn.cursor()
+        cursor.execute('DELETE FROM feiniu_items')
+        self.conn.commit()
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def get_all_feiniu_items(self):
+        """获取全部飞牛影视媒体条目，字段形状与 emby_items 对齐，供共享匹配器使用"""
+        cursor = self.conn.cursor()
+        cursor.execute('''
+        SELECT feiniu_id AS emby_id, name, original_title, year, item_type,
+            provider_tmdb, provider_imdb, provider_tvdb, season_numbers,
+            '' AS season_imdb_ids, last_updated
+        FROM feiniu_items
+        ''')
+        columns = [description[0] for description in cursor.description]
+        rows = cursor.fetchall()
+        return [dict(zip(columns, row)) for row in rows]
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def get_feiniu_item_count(self):
+        """获取飞牛影视媒体条目数量"""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT COUNT(*) FROM feiniu_items')
+        return cursor.fetchone()[0]
+
+    @retry_on_locked(max_retries=3, base_delay=0.1)
+    def get_feiniu_season_cache(self):
+        """读取季缓存 {feiniu_id: {season_numbers, season_checked_at}}，供增量复用"""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT feiniu_id, season_numbers, season_checked_at FROM feiniu_items')
+        return {
+            row[0]: {
+                'season_numbers': row[1] or '',
+                'season_checked_at': int(row[2] or 0),
+            }
+            for row in cursor.fetchall()
+        }
 
     # ==================== douban_imdb_cache ====================
 

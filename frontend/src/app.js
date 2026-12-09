@@ -292,6 +292,7 @@ export default {
           alist_strm_gen: 'AList Strm Gen',
           aria2: 'Aria2',
           emby: 'Emby',
+          feiniu: '飞牛影视',
           plex: 'Plex'
         },
         configHasLoaded: false,
@@ -379,7 +380,9 @@ export default {
             // 运行日志显示范围（天），默认1天
             runtime_log_display_days: 1,
             // Emby 媒体库拉取周期（秒），默认6小时（21600秒）
-            emby_library_refresh_interval_seconds: 21600
+            emby_library_refresh_interval_seconds: 21600,
+            // 飞牛影视媒体库拉取周期（秒），默认6小时（21600秒）
+            feiniu_library_refresh_interval_seconds: 21600
           },
           plugin_config_mode: {
             aria2: "independent",
@@ -755,11 +758,12 @@ export default {
             ]
           }
         },
-        // Emby 入库状态（影视发现页海报指示灯）
-        embyStatusMap: {},
-        embyStatusLoaded: false,
-        embyStatusConfigured: true,
-        embyRefreshing: false,
+        // 媒体库入库状态（影视发现页海报指示灯，Emby / 飞牛影视合并展示）
+        mediaStatusMap: {},
+        mediaStatusLoaded: false,
+        mediaStatusConfigured: { emby: false, feiniu: false },
+        mediaStatusErrors: {},
+        mediaRefreshing: { emby: false, feiniu: false },
         // 豆瓣侧拿不到 IMDb ID 的条目（用于 tooltip 说明比对依据）
         discoveryImdbMissing: [],
         // 追剧日历相关数据
@@ -1199,6 +1203,11 @@ export default {
             const plugins = this.getAvailablePlugins(this.formData.plugins) || {};
             return plugins[this.activePluginConfigTab] || {};
           } catch (e) { return {}; }
+        },
+        // 是否至少配置了一个媒体服务器（决定影视发现页入库角标是否显示）
+        hasConfiguredMediaServer() {
+          const configured = this.mediaStatusConfigured || {};
+          return !!(configured.emby || configured.feiniu);
         },
         // 系统配置：搜索来源当前选中的来源（回退到 cloudsaver）
         activeSourceConfigTab() {
@@ -5978,6 +5987,11 @@ export default {
             emby: {
               url: "Emby 服务器地址，如：http://192.168.1.100:8096",
               token: "Emby 的 API 密钥，在 Emby 的管理 - 高级 - API 密钥中生成"
+            },
+            feiniu: {
+              url: "飞牛影视服务器地址，如：http://192.168.1.100:5666",
+              username: "fnOS 账号用户名",
+              password: "fnOS 账号密码"
             }
           };
           
@@ -6017,6 +6031,11 @@ export default {
             emby: {
               url: "Emby服务器地址",
               token: "Emby的API密钥"
+            },
+            feiniu: {
+              url: "飞牛影视使用 fnOS 私有接口，填 NAS 局域网地址和系统账号",
+              username: "需要有媒体库访问权限的账号",
+              password: "需要有媒体库访问权限的账号"
             }
           };
           
@@ -7199,7 +7218,8 @@ export default {
                   aired_refresh_time: "00:00",
                   runtime_log_display_days: 1,
                   cloud_unarchive_timeout_seconds: 100,
-                  emby_library_refresh_interval_seconds: 21600
+                  emby_library_refresh_interval_seconds: 21600,
+                  feiniu_library_refresh_interval_seconds: 21600
                 };
               } else {
                 if (config_data.performance.calendar_refresh_interval_seconds === undefined || config_data.performance.calendar_refresh_interval_seconds === null) {
@@ -7216,6 +7236,9 @@ export default {
                 }
                 if (config_data.performance.emby_library_refresh_interval_seconds === undefined || config_data.performance.emby_library_refresh_interval_seconds === null) {
                   config_data.performance.emby_library_refresh_interval_seconds = 21600;
+                }
+                if (config_data.performance.feiniu_library_refresh_interval_seconds === undefined || config_data.performance.feiniu_library_refresh_interval_seconds === null) {
+                  config_data.performance.feiniu_library_refresh_interval_seconds = 21600;
                 }
               }
               // 确保execution_mode有默认值
@@ -14576,7 +14599,7 @@ export default {
               if (requestId !== this.discovery.searchRequestId) return;
               this.discovery.items = response.data.data.items || [];
               this.discovery.isSearchMode = true;
-              this.checkEmbyStatus(requestId, 'search');
+              this.checkMediaStatus(requestId, 'search');
             } else {
               if (requestId !== this.discovery.searchRequestId) return;
               this.discovery.error = response.data.message || '搜索影视失败';
@@ -14663,7 +14686,7 @@ export default {
             if (response.data.success) {
               if (requestId !== this.discovery.discoveryRequestId || this.discovery.isSearchOpen) return;
               this.discovery.items = response.data.data.items || [];
-              this.checkEmbyStatus(requestId, 'discovery');
+              this.checkMediaStatus(requestId, 'discovery');
             } else {
               if (requestId !== this.discovery.discoveryRequestId || this.discovery.isSearchOpen) return;
               this.discovery.error = response.data.message || '获取榜单数据失败';
@@ -14678,9 +14701,8 @@ export default {
             }
           }
         },
-        async checkEmbyStatus(requestId, source) {
+        async checkMediaStatus(requestId, source) {
           // 防止快速切换时旧请求结果覆盖新数据
-          if (!this.discovery.items.length) return;
           const trackId = source === 'search' ? 'searchRequestId' : 'discoveryRequestId';
           const currentId = this.discovery[trackId];
           if (requestId !== currentId) return;
@@ -14689,7 +14711,7 @@ export default {
             // 这样即便豆瓣与 TMDB 译名不同，也能凭 IMDb 判断是否已入库
             await this.ensureDiscoveryImdbIds(requestId, trackId);
             if (this.discovery[trackId] !== requestId) return;
-            const payload = this.discovery.items.map(item => ({
+            const payload = (this.discovery.items || []).map(item => ({
               id: item.id,
               title: item.title,
               year: item.year,
@@ -14698,15 +14720,18 @@ export default {
               media_type: item.media_type,
               content_type: item.content_type || this.getDiscoveryContentType(item)
             }));
-            const res = await axios.post('/api/emby/check_items', { items: payload });
-            if (res.data.success) {
+            // 空列表也要请求：用于取回各媒体服务器的 configured 状态，决定角标是否显示
+            const res = await axios.post('/api/media/check_items', { items: payload });
+            if (res.data && res.data.success) {
               if (this.discovery[trackId] !== requestId) return;
-              this.embyStatusMap = res.data.data.status_map || {};
-              this.embyStatusConfigured = res.data.data.configured;
-              this.embyStatusLoaded = true;
+              const data = res.data.data || {};
+              this.mediaStatusMap = data.status_map || {};
+              this.mediaStatusConfigured = data.configured || { emby: false, feiniu: false };
+              this.mediaStatusErrors = data.errors || {};
+              this.mediaStatusLoaded = true;
             }
           } catch (e) {
-            console.error('Emby 入库状态检查失败:', e);
+            console.error('媒体库入库状态检查失败:', e);
           }
         },
         // 为豆瓣榜单卡批量补齐 IMDb ID，并把结果写回卡片（后续比对/重绘直接复用）
@@ -14742,7 +14767,7 @@ export default {
             console.warn('补全豆瓣 IMDb ID 失败:', e);
           }
         },
-        getEmbyStatusKey(item) {
+        getMediaStatusKey(item) {
           if (item.tmdb_id && item.media_type) {
             return `tmdb-${item.media_type}-${item.tmdb_id}`;
           }
@@ -14751,60 +14776,71 @@ export default {
           }
           return `title-${item.title}-${item.year || ''}`;
         },
-        getEmbyStatus(item) {
-          const key = this.getEmbyStatusKey(item);
-          return this.embyStatusMap[key] || null;
+        getMediaStatus(item) {
+          const key = this.getMediaStatusKey(item);
+          return this.mediaStatusMap[key] || null;
         },
-        getEmbyStatusClass(item) {
-          const status = this.getEmbyStatus(item);
+        getMediaStatusClass(item) {
+          const status = this.getMediaStatus(item);
           if (status && status.in_library) return 'in-library';
           return 'not-in-library';
         },
-        getEmbyStatusIcon(item) {
-          const status = this.getEmbyStatus(item);
+        getMediaStatusIcon(item) {
+          const status = this.getMediaStatus(item);
           if (status && status.in_library) return 'bi bi-check-circle-fill';
           return 'bi bi-x-circle-fill';
         },
-        getEmbyStatusTooltip(item) {
-          const status = this.getEmbyStatus(item);
-          if (status && status.in_library) {
-            const seasons = status.seasons;
-            const matchBy = status.match_by || '';
-            // imdb：整剧 IMDb 命中；imdb-season：豆瓣填的是「这一季」的 IMDb，按季对上
-            let via = '';
-            if (matchBy === 'imdb') via = '（IMDb 匹配）';
-            else if (matchBy === 'imdb-season') via = '（季 IMDb 匹配）';
-            if (seasons) {
-              const seasonList = seasons.split(',').filter(Boolean).map(s => '第' + s + '季').join('、');
-              return seasonList ? `已在 Emby 入库: ${seasonList}${via}` : `已在 Emby 入库${via}`;
+        getMediaStatusTooltip(item) {
+          const status = this.getMediaStatus(item);
+          const details = (status && Array.isArray(status.details)) ? status.details : [];
+          if (!details.length) return '未在媒体库入库';
+          const lines = details.map(detail => {
+            const label = detail.label || (detail.source === 'feiniu' ? '飞牛影视' : 'Emby');
+            if (detail.in_library) {
+              // imdb：整剧 IMDb 命中；imdb-season：豆瓣填的是「这一季」的 IMDb，按季对上
+              let via = '';
+              const matchBy = detail.match_by || '';
+              if (matchBy === 'imdb') via = '（IMDb 匹配）';
+              else if (matchBy === 'imdb-season') via = '（季 IMDb 匹配）';
+              else if (matchBy === 'tmdb') via = '（TMDB 匹配）';
+              const seasonList = String(detail.seasons || '')
+                .split(',').filter(Boolean).map(s => '第' + s + '季').join('、');
+              return seasonList ? `已在 ${label} 入库: ${seasonList}${via}` : `已在 ${label} 入库${via}`;
             }
-            return `已在 Emby 入库${via}`;
-          }
-          if (!item.tmdb_id && !item.imdb_id && this.discoveryImdbMissing.includes(String(item.id))) {
-            return '未在 Emby 入库（豆瓣无 IMDb，按名称比对）';
-          }
-          return '未在 Emby 入库';
+            if (detail.cache_empty) {
+              return `${label}：媒体库缓存为空，请先在插件设置中拉取`;
+            }
+            let line = `未在 ${label} 入库`;
+            if (detail.source === 'emby' && !item.tmdb_id && !item.imdb_id
+                && this.discoveryImdbMissing.includes(String(item.id))) {
+              line += '（豆瓣无 IMDb，按名称比对）';
+            }
+            return line;
+          });
+          return lines.join('\n');
         },
-        async refreshEmbyCache() {
-          if (this.embyRefreshing) return;
-          this.embyRefreshing = true;
+        async refreshMediaCache(source = 'emby') {
+          if (!Object.prototype.hasOwnProperty.call(this.mediaRefreshing, source)) return;
+          if (this.mediaRefreshing[source]) return;
+          this.mediaRefreshing[source] = true;
           try {
-            const res = await axios.post('/api/emby/refresh_cache');
-            if (res.data.success) {
-              this.showToast(res.data.message || 'Emby 媒体库缓存已更新');
+            const res = await axios.post('/api/media/refresh_cache', { source });
+            if (res.data && res.data.success) {
+              this.showToast(res.data.message || (source === 'emby' ? 'Emby 媒体库缓存已更新' : '飞牛影视媒体库缓存已更新'));
               // 刷新成功后重新检查当前发现页的入库状态
               const requestId = this.discovery.isSearchMode
                 ? this.discovery.searchRequestId
                 : this.discovery.discoveryRequestId;
-              await this.checkEmbyStatus(requestId, this.discovery.isSearchMode ? 'search' : 'discovery');
+              await this.checkMediaStatus(requestId, this.discovery.isSearchMode ? 'search' : 'discovery');
             } else {
-              this.showToast(res.data.message || '刷新失败');
+              this.showToast((res.data && res.data.message) || '刷新失败');
             }
           } catch (e) {
-            console.error('刷新 Emby 缓存失败:', e);
-            this.showToast('刷新失败，请检查 Emby 配置');
+            console.error(`刷新 ${source === 'emby' ? 'Emby' : '飞牛影视'} 缓存失败:`, e);
+            const serverMessage = e && e.response && e.response.data && e.response.data.message;
+            this.showToast(serverMessage || '刷新失败');
           } finally {
-            this.embyRefreshing = false;
+            this.mediaRefreshing[source] = false;
           }
         },
         openDoubanPage(item) {

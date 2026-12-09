@@ -3793,7 +3793,7 @@ html.theme-light .discovery-search .input-group-append .btn:disabled {
   backdrop-filter: blur(8px);
   border: 1px solid rgba(251, 191, 36, 0.3);
 }
-.discovery-emby-status {
+.discovery-media-status {
   position: absolute;
   left: 8px;
   bottom: 8px;
@@ -3810,13 +3810,13 @@ html.theme-light .discovery-search .input-group-append .btn:disabled {
   transition: opacity 0.18s ease;
   cursor: default;
 }
-.discovery-emby-status.in-library {
+.discovery-media-status.in-library {
   background: #16a34a;
 }
-.discovery-emby-status.not-in-library {
+.discovery-media-status.not-in-library {
   background: #dc2626;
 }
-.discovery-item:hover .discovery-emby-status {
+.discovery-item:hover .discovery-media-status {
   opacity: 0.35;
 }
 .discovery-create-task {

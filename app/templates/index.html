@@ -50,7 +50,7 @@
   <link rel="preload" as="font" type="font/woff2" href="./static/css/fonts/bootstrap-icons.woff2" crossorigin>
   <link rel="stylesheet" href="./static/css/bootstrap.min.css?v=1">
   <link rel="stylesheet" href="./static/css/bootstrap-icons.subset.css?v=3">
-  <link rel="stylesheet" href="./static/css/main.css?v=87">
+  <link rel="stylesheet" href="./static/css/main.css?v=88">
   <!-- 站点图标：浏览器标签页 favicon + iOS 添加到主屏幕图标 -->
   <link rel="icon" href="./static/images/favicon.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./static/images/apple-touch-icon.png">
@@ -469,10 +469,15 @@
                                    @change="onPluginConfigModeChange(activePluginConfigTab)"
                                    :options="[{value:'independent',text:'独立配置'},{value:'global',text:'全局配置'}]"></filter-select>
                   </div>
-                  <!-- Emby 立即刷新媒体库缓存按钮 -->
+                  <!-- Emby / 飞牛影视 立即刷新媒体库缓存按钮 -->
                   <div v-if="activePluginConfigTab === 'emby'" class="mb-2">
-                    <button type="button" class="btn btn-sm btn-outline-primary" @click="refreshEmbyCache" :disabled="embyRefreshing">
-                      <i class="bi bi-arrow-clockwise"></i> {{ embyRefreshing ? '刷新中…' : '立即拉取 Emby 媒体库' }}
+                    <button type="button" class="btn btn-sm btn-outline-primary" @click="refreshMediaCache('emby')" :disabled="mediaRefreshing.emby">
+                      <i class="bi bi-arrow-clockwise"></i> {{ mediaRefreshing.emby ? '刷新中…' : '立即拉取 Emby 媒体库' }}
+                    </button>
+                  </div>
+                  <div v-if="activePluginConfigTab === 'feiniu'" class="mb-2">
+                    <button type="button" class="btn btn-sm btn-outline-primary" @click="refreshMediaCache('feiniu')" :disabled="mediaRefreshing.feiniu">
+                      <i class="bi bi-arrow-clockwise"></i> {{ mediaRefreshing.feiniu ? '刷新中…' : '立即拉取 飞牛影视 媒体库' }}
                     </button>
                   </div>
                   <!-- 全局插件配置选项 -->
@@ -872,6 +877,17 @@
                     <span class="input-group-text">Emby库拉取周期</span>
                   </div>
                   <input type="text" class="form-control no-spinner" v-model="formData.performance.emby_library_refresh_interval_seconds" placeholder="21600">
+                  <div class="input-group-append">
+                    <span class="input-group-text square-append">秒</span>
+                  </div>
+                </div>
+              </div>
+              <div class="col-lg-4 col-md-6 mb-2">
+                <div class="input-group" title="飞牛影视媒体库数据定时拉取周期（用于影视发现入库状态匹配），设置为0或负数可关闭。默认值：21600（6小时）">
+                  <div class="input-group-prepend">
+                    <span class="input-group-text">飞牛影视库拉取周期</span>
+                  </div>
+                  <input type="text" class="form-control no-spinner" v-model="formData.performance.feiniu_library_refresh_interval_seconds" placeholder="21600">
                   <div class="input-group-append">
                     <span class="input-group-text square-append">秒</span>
                   </div>
@@ -2232,11 +2248,11 @@
                     <div class="discovery-rating" v-if="item.rating && item.rating.value">
                       {{ parseFloat(item.rating.value).toFixed(1) }}
                     </div>
-                    <div class="discovery-emby-status"
-                         :class="getEmbyStatusClass(item)"
-                         :title="getEmbyStatusTooltip(item)"
-                         v-if="embyStatusLoaded && embyStatusConfigured">
-                      <i :class="getEmbyStatusIcon(item)"></i>
+                    <div class="discovery-media-status"
+                         :class="getMediaStatusClass(item)"
+                         :title="getMediaStatusTooltip(item)"
+                         v-if="mediaStatusLoaded && hasConfiguredMediaServer">
+                      <i :class="getMediaStatusIcon(item)"></i>
                     </div>
                     <div class="discovery-create-task" @click.stop="createTaskFromDiscovery(item)" title="创建任务">
                       <i class="bi bi-plus-lg"></i>

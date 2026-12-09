@@ -104,6 +104,8 @@ from utils.auto_backup import ensure_daily_backup_if_due
 from sdk.tmdb_service import TMDBService
 from sdk.trakt_service import TraktService
 from sdk.emby_service import EmbyService
+from sdk.feiniu_service import FeiniuService
+from sdk.media_status import MEDIA_SOURCE_LABELS, merge_status_maps
 from sdk.db import CalendarDB, compute_calendar_refresh_schedule
 from sdk.db import RecordDB, normalize_save_path, save_path_matches, record_belongs_to_task_path
 
@@ -1870,10 +1872,12 @@ scheduler = BackgroundScheduler(
 _crontab_task_process = None  # 定时运行全部任务的进程对象
 _calendar_refresh_thread = None  # 追剧日历自动刷新的线程对象
 _emby_refresh_thread = None  # Emby 媒体库缓存自动刷新的线程对象
+_feiniu_refresh_thread = None  # 飞牛影视媒体库缓存自动刷新的线程对象
 # 记录每日任务上次生效的时间，避免重复日志
 _daily_aired_last_time_str = None
 _calendar_refresh_last_interval = None
 _emby_refresh_last_interval = None
+_feiniu_refresh_last_interval = None
 _last_crontab = None
 _last_crontab_delay = None
 _aired_on_demand_checked_date = None  # 本进程内，当天是否已进行过一次按需检查
@@ -3546,6 +3550,7 @@ def is_login():
         return False
 DEFAULT_REFRESH_SECONDS = 21600
 DEFAULT_EMBY_REFRESH_SECONDS = 21600
+DEFAULT_FEINIU_REFRESH_SECONDS = 21600
 
 # 豆瓣图片代理全局并发限制，避免瞬时高并发触发远端限流/断连
 DOUBAN_PROXY_MAX_CONCURRENCY = 15
@@ -3933,6 +3938,7 @@ def get_data():
             'backup_enabled': True,
             'backup_max_count': 4,
             'emby_library_refresh_interval_seconds': DEFAULT_EMBY_REFRESH_SECONDS,
+            'feiniu_library_refresh_interval_seconds': DEFAULT_FEINIU_REFRESH_SECONDS,
         }
     else:
         if 'calendar_refresh_interval_seconds' not in perf:
@@ -3947,6 +3953,8 @@ def get_data():
             data['performance']['backup_max_count'] = 4
         if 'emby_library_refresh_interval_seconds' not in perf:
             data['performance']['emby_library_refresh_interval_seconds'] = DEFAULT_EMBY_REFRESH_SECONDS
+        if 'feiniu_library_refresh_interval_seconds' not in perf:
+            data['performance']['feiniu_library_refresh_interval_seconds'] = DEFAULT_FEINIU_REFRESH_SECONDS
 
     # 任务设置：自动清理已完成任务默认值（默认关闭，保留 7 天）
     task_settings = data.get('task_settings') if isinstance(data, dict) else None
@@ -4438,6 +4446,12 @@ def update():
             restart_emby_refresh_job()
         except Exception as e:
             logging.warning(f"重启 Emby 媒体库自动拉取任务失败: {e}")
+
+        # 根据最新性能配置重启飞牛影视媒体库自动拉取任务
+        try:
+            restart_feiniu_refresh_job()
+        except Exception as e:
+            logging.warning(f"重启飞牛影视媒体库自动拉取任务失败: {e}")
         
         # 根据最新性能配置重启已播出集数更新任务
         try:
@@ -4480,6 +4494,7 @@ def update():
             'aired_refresh_time': '00:00',
             'cloud_unarchive_timeout_seconds': 100,
             'emby_library_refresh_interval_seconds': DEFAULT_EMBY_REFRESH_SECONDS,
+            'feiniu_library_refresh_interval_seconds': DEFAULT_FEINIU_REFRESH_SECONDS,
         }
     else:
         config_data['performance'].setdefault('calendar_refresh_interval_seconds', DEFAULT_REFRESH_SECONDS)
@@ -4489,6 +4504,7 @@ def update():
         config_data['performance'].setdefault('backup_enabled', True)
         config_data['performance'].setdefault('backup_max_count', 4)
         config_data['performance'].setdefault('emby_library_refresh_interval_seconds', DEFAULT_EMBY_REFRESH_SECONDS)
+        config_data['performance'].setdefault('feiniu_library_refresh_interval_seconds', DEFAULT_FEINIU_REFRESH_SECONDS)
     with Config.locked_file(CONFIG_PATH):
         try:
             on_disk = Config.read_json(CONFIG_PATH)
@@ -7244,6 +7260,10 @@ def reload_tasks():
             pass
         try:
             restart_emby_refresh_job()
+        except Exception:
+            pass
+        try:
+            restart_feiniu_refresh_job()
         except Exception:
             pass
         try:
@@ -12613,6 +12633,100 @@ def run_emby_refresh_internal():
         logging.warning(f"Emby 媒体库拉取任务异常: {e}")
 
 
+def restart_feiniu_refresh_job():
+    """飞牛影视媒体库数据定时拉取任务"""
+    try:
+        global _feiniu_refresh_last_interval
+        perf = config_data.get('performance', {}) if isinstance(config_data, dict) else {}
+        interval_seconds = int(perf.get('feiniu_library_refresh_interval_seconds', DEFAULT_FEINIU_REFRESH_SECONDS))
+        if interval_seconds <= 0:
+            try:
+                scheduler.remove_job('feiniu_refresh_job')
+            except Exception:
+                pass
+            if _feiniu_refresh_last_interval is not None:
+                logging.info("已关闭飞牛影视媒体库自动拉取")
+                _feiniu_refresh_last_interval = None
+            return
+        try:
+            scheduler.remove_job('feiniu_refresh_job')
+        except Exception:
+            pass
+        scheduler.add_job(
+            run_feiniu_refresh_wrapper,
+            IntervalTrigger(seconds=interval_seconds),
+            id='feiniu_refresh_job',
+            replace_existing=True,
+            misfire_grace_time=None,
+            coalesce=True,
+            max_instances=1,
+        )
+        if scheduler.state == 0:
+            scheduler.start()
+        try:
+            if IS_FLASK_SERVER_PROCESS:
+                if _feiniu_refresh_last_interval != interval_seconds:
+                    logging.info(f"已启动飞牛影视媒体库自动拉取，周期 {interval_seconds} 秒")
+                    _feiniu_refresh_last_interval = interval_seconds
+        except Exception:
+            pass
+    except Exception as e:
+        logging.warning(f"配置飞牛影视媒体库自动拉取任务失败: {e}")
+
+
+def run_feiniu_refresh_wrapper():
+    """飞牛影视媒体库缓存自动拉取的包装函数"""
+    global _feiniu_refresh_thread
+    logging.info(">>> 开始执行飞牛影视媒体库自动拉取")
+    if _feiniu_refresh_thread is not None:
+        try:
+            if _feiniu_refresh_thread.is_alive():
+                logging.warning(">>> 检测到上一次飞牛影视媒体库自动拉取仍在运行，将忽略本次执行")
+                return
+        except Exception as e:
+            logging.warning(f">>> 检查上一次飞牛影视媒体库自动拉取状态时出错: {e}")
+        finally:
+            _feiniu_refresh_thread = None
+
+    def run_in_thread():
+        global _feiniu_refresh_thread
+        try:
+            run_feiniu_refresh_internal()
+            logging.info(">>> 飞牛影视媒体库自动拉取执行成功")
+        except Exception as e:
+            logging.error(f">>> 飞牛影视媒体库自动拉取执行异常: {str(e)}")
+            import traceback
+            logging.error(f">>> 异常堆栈: {traceback.format_exc()}")
+        finally:
+            _feiniu_refresh_thread = None
+
+    _feiniu_refresh_thread = Thread(target=run_in_thread, daemon=True)
+    _feiniu_refresh_thread.start()
+
+
+def run_feiniu_refresh_internal():
+    """执行飞牛影视媒体库数据拉取并写入本地缓存"""
+    try:
+        feiniu_svc = FeiniuService.from_config(config_data)
+        if not feiniu_svc.is_configured():
+            logging.info("飞牛影视未配置，跳过媒体库拉取")
+            return
+        db = CalendarDB()
+        try:
+            result = feiniu_svc.refresh_local_cache(db)
+        finally:
+            try:
+                db.close()
+            except Exception:
+                pass
+        if result.get('success'):
+            logging.info(f"飞牛影视媒体库缓存更新完成: {result.get('message', '')}")
+        else:
+            logging.warning(f"飞牛影视媒体库缓存更新失败: {result.get('message', '')}")
+    except Exception as e:
+        logging.warning(f"飞牛影视媒体库拉取任务异常: {e}")
+
+
 # 本地缓存读取：获取最新一季的本地剧集数据
 @app.route("/api/calendar/episodes_local")
 def get_calendar_episodes_local():
@@ -13476,6 +13590,166 @@ def emby_cache_status():
         return jsonify({'success': False, 'message': str(e)})
 
 
+def _media_source_services():
+    """(来源标识, 服务类) 列表，顺序决定前端提示顺序"""
+    return (("emby", EmbyService), ("feiniu", FeiniuService))
+
+
+def _collect_media_status(item_list, cal_db):
+    """同时匹配 Emby / 飞牛影视 的入库状态并合并。"""
+    per_source = {}
+    configured = {}
+    empty_sources = set()
+    errors = {}
+    for source, service_cls in _media_source_services():
+        label = MEDIA_SOURCE_LABELS.get(source, source)
+        try:
+            service = service_cls.from_config(config_data)
+        except Exception as exc:
+            configured[source] = False
+            errors[source] = str(exc)
+            logging.warning(f"{label} 服务初始化失败: {exc}")
+            continue
+        configured[source] = service.is_configured()
+        if not configured[source]:
+            continue
+        if not item_list:
+            # 空列表只关心 configured（前端据此决定角标显隐），不触发匹配
+            continue
+        try:
+            per_source[source] = service.match_items(item_list, cal_db)
+            count = (cal_db.get_emby_item_count() if source == 'emby'
+                     else cal_db.get_feiniu_item_count())
+            if count == 0:
+                empty_sources.add(source)
+        except Exception as exc:
+            errors[source] = str(exc)
+            logging.warning(f"{label} 入库匹配失败: {exc}")
+    status_map = merge_status_maps(per_source, configured, empty_sources)
+    return status_map, configured, errors
+
+
+@app.route("/api/media/check_items", methods=["POST"])
+def media_check_items():
+    """批量检查影视发现页 items 在各媒体服务器（Emby / 飞牛影视）中的入库状态"""
+    if not is_login():
+        return jsonify({'success': False, 'message': '未登录'}), 401
+    try:
+        payload = request.get_json(silent=True) or {}
+        item_list = payload.get('items', []) if isinstance(payload, dict) else payload
+        if not isinstance(item_list, list):
+            item_list = []
+        item_list = [item for item in item_list if isinstance(item, dict)]
+        cal_db = CalendarDB()
+        try:
+            if item_list:
+                # 豆瓣卡先补 IMDb ID，再交给匹配器做 IMDb 优先比对
+                imdb_map = _attach_douban_imdb_ids(item_list, cal_db)
+                if imdb_map:
+                    for item in item_list:
+                        subject_id = DoubanService._subject_id_of(item)
+                        info = imdb_map.get(subject_id) if subject_id else None
+                        if info and info.get('imdb_id'):
+                            item['imdb_id'] = info['imdb_id']
+            status_map, configured, errors = _collect_media_status(item_list, cal_db)
+        finally:
+            try:
+                cal_db.close()
+            except Exception:
+                pass
+        return jsonify({'success': True, 'data': {
+            'status_map': status_map,
+            'configured': configured,
+            'errors': errors,
+        }})
+    except Exception as e:
+        logging.error(f"媒体库入库状态检查失败: {str(e)}")
+        return jsonify({'success': False, 'message': f'检查失败: {str(e)}'})
+
+
+@app.route("/api/media/refresh_cache", methods=["POST"])
+def media_refresh_cache():
+    """手动触发指定媒体服务器的媒体库缓存拉取（source: emby / feiniu / all）"""
+    if not is_login():
+        return jsonify({'success': False, 'message': '未登录'}), 401
+    try:
+        payload = request.get_json(silent=True) or {}
+        source = str(payload.get('source') or 'all').strip().lower() if isinstance(payload, dict) else 'all'
+        if source not in ('emby', 'feiniu', 'all'):
+            return jsonify({'success': False, 'message': 'source 参数无效'}), 400
+        targets = ('emby', 'feiniu') if source == 'all' else (source,)
+        results = {}
+        cal_db = CalendarDB()
+        try:
+            for target in targets:
+                label = MEDIA_SOURCE_LABELS.get(target, target)
+                service_cls = EmbyService if target == 'emby' else FeiniuService
+                try:
+                    service = service_cls.from_config(config_data)
+                except Exception as exc:
+                    results[target] = {'success': False, 'count': 0,
+                                       'message': f'{label} 配置读取失败: {exc}'}
+                    continue
+                if not service.is_configured():
+                    results[target] = {'success': False, 'count': 0,
+                                       'message': f'{label} 未配置，请先在插件设置中填写'}
+                    continue
+                try:
+                    results[target] = service.refresh_local_cache(cal_db)
+                except Exception as exc:
+                    logging.error(f"{label} 媒体库缓存刷新失败: {exc}")
+                    results[target] = {'success': False, 'count': 0,
+                                       'message': f'刷新失败: {exc}'}
+        finally:
+            try:
+                cal_db.close()
+            except Exception:
+                pass
+        success = any((result or {}).get('success') for result in results.values())
+        messages = []
+        for target in targets:
+            result = results.get(target) or {}
+            label = MEDIA_SOURCE_LABELS.get(target, target)
+            text = result.get('message') or ('成功' if result.get('success') else '失败')
+            messages.append(f"{label}：{text}")
+        return jsonify({'success': success, 'message': '；'.join(messages), 'results': results})
+    except Exception as e:
+        logging.error(f"手动刷新媒体库缓存失败: {str(e)}")
+        return jsonify({'success': False, 'message': f'刷新失败: {str(e)}'})
+
+
+@app.route("/api/media/cache_status")
+def media_cache_status():
+    """获取各媒体服务器缓存状态（是否配置、条目数量）"""
+    if not is_login():
+        return jsonify({'success': False, 'message': '未登录'}), 401
+    try:
+        sources = {}
+        cal_db = CalendarDB()
+        try:
+            for source, service_cls in _media_source_services():
+                label = MEDIA_SOURCE_LABELS.get(source, source)
+                try:
+                    service = service_cls.from_config(config_data)
+                    configured = service.is_configured()
+                except Exception:
+                    configured = False
+                try:
+                    count = (cal_db.get_emby_item_count() if source == 'emby'
+                             else cal_db.get_feiniu_item_count())
+                except Exception:
+                    count = 0
+                sources[source] = {'label': label, 'configured': configured, 'count': count}
+        finally:
+            try:
+                cal_db.close()
+            except Exception:
+                pass
+        return jsonify({'success': True, 'data': {'sources': sources}})
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)})
+
+
 @app.route("/api/douban/imdb_map", methods=["POST"])
 def douban_imdb_map():
     """为豆瓣条目批量解析 IMDb ID（带本地缓存），供入库比对使用。
@@ -13678,6 +13952,10 @@ if __name__ == "__main__":
         pass
     try:
         restart_emby_refresh_job()
+    except Exception:
+        pass
+    try:
+        restart_feiniu_refresh_job()
     except Exception:
         pass
     try:
