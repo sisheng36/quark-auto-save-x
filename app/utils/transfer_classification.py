@@ -32,6 +32,18 @@ _SEARCH_KEYS = {
     "movie": ("search_movie_all", "get_movie_details", "title", "original_title", "release_date"),
     "tv": ("search_tv_show_all", "get_tv_show_details", "name", "original_name", "first_air_date"),
 }
+# 这些结论说明「当时判不出来」而不是「以后也不会变」：TMDB 补上别名、用户改好目录名或
+# 配好密钥之后都应重新判定，因此命中它们时不走「一次定终身」的固定目的地。
+RETRYABLE_DESTINATION_REASONS = frozenset({
+    "unidentified", "ambiguous_tmdb", "tmdb_unavailable", "no_tmdb_key", "no_match",
+})
+_ALIAS_METHODS = {
+    "movie": "get_movie_alternative_titles",
+    "tv": "get_tv_show_alternative_titles",
+}
+# A localized name may only live in the alias list; cap the follow-up lookups so a
+# wild search result cannot turn into one request per candidate.
+_ALIAS_CANDIDATE_LIMIT = 8
 
 
 def _mapping(value):
@@ -320,18 +332,51 @@ def _task_title(task, extracted, path_parts, root_parts):
     return title, year
 
 
+def _alias_title_key(service, kind, tmdb_id, title_key, year):
+    """Return True when one of the entry's alternative titles equals the query.
+
+    Some shows only carry a localized name (for example 银翼杀手2099) as a
+    regional alias, while name/original_name stay in the original language.
+    Aliases are compared with the same exact normalized key and are only
+    consulted after the exact pass produced nothing, so a unique exact match
+    never triggers extra requests.
+    """
+    fetch = getattr(service, _ALIAS_METHODS[kind], None)
+    if not callable(fetch):
+        return False
+    try:
+        payload = _mapping(fetch(tmdb_id))
+    except Exception:
+        # An alias lookup failure must not turn an unknown title into a TMDB outage.
+        return False
+    entries = payload.get("results") or payload.get("titles") or []
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        entry = _mapping(entry)
+        if _title_key(_text(entry.get("title")) or _text(entry.get("name"))) != title_key:
+            continue
+        alias_year = _year(_text(entry.get("release_date") or entry.get("first_air_date"))[:4])
+        if year and alias_year and alias_year != year:
+            continue
+        return True
+    return False
+
+
 def _search_tmdb(service, media_type, title, year):
     title_key = _title_key(title)
     if not title_key:
         return None, "unidentified"
 
     matches = set()
+    by_kind = {}
     for kind in (media_type,) if media_type else ("movie", "tv"):
         search, _, title_field, original_field, date_field = _SEARCH_KEYS[kind]
         candidates = getattr(service, search)(title, year or None)
         # A failure on either endpoint leaves uniqueness unknown.
         if not isinstance(candidates, list) or (not candidates and getattr(service, "last_error", None)):
             return None, "tmdb_unavailable"
+        by_kind[kind] = (candidates, date_field)
         for item in candidates:
             item = _mapping(item)
             if title_key not in (_title_key(item.get(title_field)), _title_key(item.get(original_field))):
@@ -341,6 +386,19 @@ def _search_tmdb(service, media_type, title, year):
             tmdb_id = _positive_id(item.get("id"))
             if tmdb_id is not None:
                 matches.add((kind, tmdb_id))
+
+    if not matches:
+        # Second pass: match the localized alias, still exact and year-checked.
+        for kind, (candidates, date_field) in by_kind.items():
+            for item in candidates[:_ALIAS_CANDIDATE_LIMIT]:
+                item = _mapping(item)
+                tmdb_id = _positive_id(item.get("id"))
+                if tmdb_id is None:
+                    continue
+                if year and _year(_text(item.get(date_field))[:4]) != year:
+                    continue
+                if _alias_title_key(service, kind, tmdb_id, title_key, year):
+                    matches.add((kind, tmdb_id))
 
     if len(matches) != 1:
         return None, "ambiguous_tmdb" if matches else "unidentified"

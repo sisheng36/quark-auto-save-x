@@ -1474,7 +1474,8 @@
                   <div class="task-field task-field-full">
                     <transfer-classification-task v-model="task.transfer_classification" :original-path="task.savepath"
                       :destination="getTaskTransferDestination(task)" :changed="isTaskTransferConfigChanged(task)"
-                      @browse="openTaskDestination(task)" @rename="openTaskDestination(task, true)" @reset="resetFolderContent(task)">
+                      @browse="openTaskDestination(task)" @rename="openTaskDestination(task, true)" @reset="resetFolderContent(task)"
+                      @recheck="recheckTaskDestination(task)">
                     </transfer-classification-task>
                   </div>
                   <div class="task-field task-field-full" :title="task.use_sequence_naming || task.use_episode_naming ? (task.use_sequence_naming ? '输入带{}占位符的重命名格式，如：剧名 - S01E{}、剧名.S03E{}等，{}将被替换为集序号（按文件名和修改日期智能排序），目录中的文件夹会被自动过滤' : '输入带[]占位符的重命名格式，如：剧名 - S01E[]、剧名.S03E[]等，[]将被替换为从文件名中提取的集编号，目录中的文件夹会被自动过滤') : '可用作筛选，只转存匹配到文件名的文件，留空则直接转存所有文件'">

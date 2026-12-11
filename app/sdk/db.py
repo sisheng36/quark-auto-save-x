@@ -240,15 +240,25 @@ class RecordDB:
 
     @retry_on_locked(max_retries=3, base_delay=0.1)
     def pin_task_destination(self, task_name, task_save_path, effective_save_path,
-                             rule_id='', rule_name='', reason=''):
-        """首次写入目的地，并返回实际保存的行。"""
+                             rule_id='', rule_name='', reason='', replace=False):
+        """写入目的地，并返回实际保存的行。
+
+        replace=False 保留首次写入的结论；replace=True 覆盖旧行，仅供调用方
+        在上一轮结论属于可重试失败（见 transfer_classification.RETRYABLE_DESTINATION_REASONS）
+        时重新判定使用。
+        """
         name = str(task_name or '').strip()
         path = normalize_save_path(task_save_path)
+        conflict = 'DO UPDATE SET' if replace else 'DO NOTHING'
+        if replace:
+            conflict += (' effective_save_path = excluded.effective_save_path,'
+                         ' rule_id = excluded.rule_id, rule_name = excluded.rule_name,'
+                         ' reason = excluded.reason')
         with self.conn:
             self.conn.execute(
                 'INSERT INTO task_transfer_destinations '
                 '(task_name, task_save_path, effective_save_path, rule_id, rule_name, reason) '
-                'VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (task_name, task_save_path) DO NOTHING',
+                'VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (task_name, task_save_path) ' + conflict,
                 (name, path, normalize_save_path(effective_save_path), rule_id or '', rule_name or '', reason or ''),
             )
             return self.get_task_destination(name, path)

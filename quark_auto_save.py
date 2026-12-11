@@ -87,7 +87,7 @@ except ImportError:
                 pass
 
 from app.utils.transfer_classification import (
-    normalize_transfer_classification, resolve_transfer_destination,
+    RETRYABLE_DESTINATION_REASONS, normalize_transfer_classification, resolve_transfer_destination,
 )
 from app.utils.transfer_operation_lock import transfer_operation_lock
 from app.utils.transfer_organize import paths_overlap
@@ -6485,6 +6485,7 @@ def _check_transfer_move_paths(path, pending_moves):
         raise RuntimeError("目录移动等待核验，请到「文件整理」确认旧媒体分类整理结果")
 
 
+
 def _resolve_task_destination(account, task, source, config_path, tmdb_services, pending_moves):
     original = task_original_save_path(task)
     if not original or source is None:
@@ -6499,8 +6500,9 @@ def _resolve_task_destination(account, task, source, config_path, tmdb_services,
             if current is None:
                 raise RuntimeError("任务已变更，请按最新任务配置重新执行")
             pinned = db.get_task_destination(name, original)
-            if pinned:
+            if pinned and pinned.get("reason") not in RETRYABLE_DESTINATION_REASONS:
                 return pinned
+            retry_pinned = pinned is not None
 
             settings = config.get("task_settings") or {}
             classification = normalize_transfer_classification(settings.get("transfer_classification"))
@@ -6534,19 +6536,23 @@ def _resolve_task_destination(account, task, source, config_path, tmdb_services,
                         raise RuntimeError("任务已变更，请按最新任务配置重新执行")
                     if _routing_inputs(latest_config, latest) != _routing_inputs(config, current):
                         continue
-                    return _pin_destination(db, name, original, decision)
-            return _pin_destination(db, name, original, decision)
+                    return _pin_destination(db, name, original, decision, replace=retry_pinned)
+            return _pin_destination(db, name, original, decision, replace=retry_pinned)
     finally:
         db.close()
     raise RuntimeError("分类配置正在修改，请稍后重新执行任务")
 
 
-def _pin_destination(db, name, original, decision):
+def _pin_destination(db, name, original, decision, *, replace=False):
     if decision["reason"] in ("disabled", "fixed"):
+        if replace:
+            # 旧行是上一轮的可重试失败，现已由任务覆盖或全局开关取代，清掉以免展示层继续引用。
+            db.delete_task_destination(name, original)
+            return decision
         return db.get_task_destination(name, original) or decision
     return db.pin_task_destination(
         name, original, decision["effective_save_path"], rule_id=decision.get("rule_id") or "",
-        rule_name=decision.get("rule_name") or "", reason=decision["reason"],
+        rule_name=decision.get("rule_name") or "", reason=decision["reason"], replace=replace,
     )
 
 

@@ -69,7 +69,9 @@ from sdk.douban_service import douban_service, DoubanService
 # 导入追剧日历相关模块
 from utils.task_extractor import TaskExtractor
 from utils.transfer_classification import (
-    normalize_task_classification, normalize_transfer_classification,
+    RETRYABLE_DESTINATION_REASONS,
+    normalize_task_classification,
+    normalize_transfer_classification,
 )
 from app.utils.library_transfer_organize import (
     check_library_organize, list_library_batch_candidates, move_library_organize,
@@ -392,6 +394,15 @@ def _task_save_path(task):
 
 def _task_path_key(task):
     return _task_name(task), _task_save_path(task)
+
+
+def _tmdb_request_failed(tmdb_service):
+    """Whether the last TMDB call failed instead of returning an authoritative answer.
+
+    只在请求层面失败（网络、密钥、限流）时返回 True：这类失败说明「这次没查到」，
+    不足以据此把任务的 content_type 降级为 other，否则转存分类会退化成 movie+tv 双搜索。
+    """
+    return bool(getattr(tmdb_service, "last_error", None))
 
 
 def _transfer_destination_for_display(task, settings, destinations):
@@ -5414,9 +5425,11 @@ def ensure_calendar_info_for_tasks(force: bool = False, budget_seconds=None, max
                     _mark_match_retry(task, failed=False)
                 else:
                     # 未匹配到任何 TMDB 节目时，将类型矫正为 other
-                    # 但如果用户手动设置了类型（user_manual_content_type），则保留用户设置，不进行自动矫正
+                    # 但如果用户手动设置了类型（user_manual_content_type），则保留用户设置，不进行自动矫正。
+                    # 另需区分「TMDB 明确没有这个条目」和「这次请求失败」：后者只是暂时没查到，
+                    # 一旦据此把类型改成 other，后续转存分类会退化成 movie+tv 双搜索并更容易认不出来。
                     user_manual_content_type = cal.get('user_manual_content_type', False)
-                    if not user_manual_content_type:
+                    if not user_manual_content_type and not _tmdb_request_failed(tmdb_service):
                         extracted['content_type'] = 'other'
                         cal['extracted'] = extracted
                         task['content_type'] = 'other'
@@ -6592,6 +6605,44 @@ def delete_file():
     else:
         response = {"success": False, "message": "缺失必要字段: fid"}
     return jsonify(response)
+
+
+@app.route("/api/transfer_destination/recheck", methods=["POST"])
+def transfer_destination_recheck():
+    """清除可重试的旧结论，让任务下次运行时重新判定。
+
+    - 旧结论属于可重试失败（见 RETRYABLE_DESTINATION_REASONS）才会清除，已锁定的分类不允许推翻；
+    - 只删除固定目的地，不触碰转存记录与网盘文件；
+    - 有等待核验的目录迁移时拒绝操作。
+    """
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"}), 401
+    params = request.get_json(silent=True)
+    if not isinstance(params, dict):
+        return jsonify({"success": False, "message": "请求格式无效"}), 400
+    name = params.get("task_name")
+    original = params.get("task_save_path")
+    if not isinstance(name, str) or not name.strip() or not isinstance(original, str) or not original.strip():
+        return jsonify({"success": False, "message": "缺少任务名称或原保存路径"}), 400
+    name, original = name.strip(), normalize_save_path(original)
+    db = RecordDB()
+    try:
+        task = next((item for item in (config_data.get("tasklist") or [])
+                     if _task_path_key(item) == (name, original)), None)
+        if task is None:
+            return jsonify({"success": False, "message": "任务已变更，请重新打开任务"}), 400
+        if db.get_task_transfer_move(name, original):
+            return jsonify({"success": False, "message": "目录移动等待核验，请到「文件整理」确认后再重新判定"}), 400
+        pinned = db.get_task_destination(name, original) or {}
+        if pinned and pinned.get("reason") not in RETRYABLE_DESTINATION_REASONS:
+            return jsonify({"success": False,
+                            "message": "此任务的实际目录已按分类规则锁定，无需重新判定；如需改判请调整分类规则或保存路径"}), 400
+        removed = db.delete_task_destination(name, original)
+    finally:
+        db.close()
+    if removed:
+        logging.info("已清除任务实际目录结论，等待重新判定：%s", name)
+    return jsonify({"success": True, "data": {"cleared": bool(removed)}})
 
 
 @app.route("/api/transfer_organize/tasks")
@@ -9788,7 +9839,8 @@ def process_single_task_async(task, tmdb_service, cal_db):
         if tmdb_service and not tmdb_id and extracted.get('show_name'):
             # 检查是否为用户手动设置的类型
             user_manual_content_type = cal.get('user_manual_content_type', False)
-            if not user_manual_content_type:
+            # 请求失败（网络/密钥/限流）不等于「TMDB 没有这个条目」，不能据此改写类型。
+            if not user_manual_content_type and not _tmdb_request_failed(tmdb_service):
                 try:
                     # 矫正 extracted 中的类型
                     extracted['content_type'] = 'other'

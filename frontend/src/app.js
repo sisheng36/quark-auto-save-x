@@ -13058,6 +13058,28 @@ export default {
         },
 
         // 重置文件夹内容（删除所有文件和记录）
+        async recheckTaskDestination(task) {
+          const saved = this.transferTaskSnapshots.get(task);
+          if (!saved?.key) return;
+          const [taskName, taskSavePath] = JSON.parse(saved.key);
+          if (this.isTaskTransferConfigChanged(task)) {
+            this.showToast('任务路径或分类设置已修改，保存后自动重新判定');
+            return;
+          }
+          if (!confirm('清除本次「未能识别影视信息」的结论，下次运行任务时重新判定？')) return;
+          try {
+            const response = await axios.post('/api/transfer_destination/recheck',
+              { task_name: taskName, task_save_path: taskSavePath });
+            if (!response.data?.success) {
+              this.showToast(response.data?.message || '重新判定失败');
+              return;
+            }
+            this.showToast('已清除旧结论，下次运行任务时会重新判定实际目录');
+            await this.refreshTransferDestinations();
+          } catch (error) {
+            this.showToast('重新判定失败：' + (error.response?.data?.message || error.message));
+          }
+        },
         async resetFolderContent(task) {
           const params = await this.getTaskDestinationParams(task);
           if (!params) return;

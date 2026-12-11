@@ -7,6 +7,9 @@ const modes = [
   { value: 'fixed', text: '固定原保存路径' }
 ];
 
+// 与后端 transfer_classification.RETRYABLE_DESTINATION_REASONS 保持一致。
+const RETRYABLE_REASONS = new Set(['unidentified', 'ambiguous_tmdb', 'tmdb_unavailable', 'no_tmdb_key', 'no_match']);
+
 export default {
   components: { FilterSelect },
   data() { return { modes }; },
@@ -17,9 +20,20 @@ export default {
     changed: { type: Boolean, default: false },
     draft: { type: Boolean, default: false }
   },
-  emits: ['update:modelValue', 'browse', 'rename', 'reset'],
+  emits: ['update:modelValue', 'browse', 'rename', 'reset', 'recheck'],
   computed: {
     mode() { return this.modelValue?.mode === 'fixed' ? 'fixed' : 'auto'; },
+    // 只有「当时判不出来」的结论才值得重判；已锁定的分类目录不允许推翻。
+    canRecheck() {
+      return !!this.destination && RETRYABLE_REASONS.has(this.destination.reason) && !this.draft;
+    },
+    // 「沿用原路径」是用户选择，「待判定」是这次没算出来，两者不能显示成同一个状态。
+    destinationBadge() {
+      const reason = this.destination?.reason;
+      if (reason === 'disabled' || reason === 'fixed') return { text: '沿用原路径', class: 'badge-secondary' };
+      if (RETRYABLE_REASONS.has(reason)) return { text: '待判定', class: 'badge-warning' };
+      return { text: '已锁定', class: 'badge-light' };
+    },
     root() { return this.modelValue?.root || ''; },
     validRoot() { return isValidClassificationRoot(this.root, this.originalPath); },
     destinationText() {
@@ -63,9 +77,8 @@ export default {
     <div class="task-field task-field-full">
       <div class="destination-heading">
         <span class="col-form-label mb-0">实际转存目录</span>
-        <span v-if="destination" class="badge"
-              :class="['disabled', 'fixed'].includes(destination.reason) ? 'badge-secondary' : 'badge-light'">
-          {{ ['disabled', 'fixed'].includes(destination.reason) ? '沿用原路径' : '已锁定' }}
+        <span v-if="destination" class="badge" :class="destinationBadge.class">
+          {{ destinationBadge.text }}
         </span>
       </div>
       <p v-if="destination" class="destination-path mb-1">{{ destination.effective_save_path }}</p>
@@ -74,6 +87,10 @@ export default {
       <div v-if="!draft" class="file-manager-action-btns mt-2">
         <button type="button" class="btn btn-sm btn-outline-secondary" :disabled="!destination" @click="$emit('browse')"><i class="bi bi-folder mr-1" aria-hidden="true"></i>浏览实际目录</button>
         <button type="button" class="btn btn-sm btn-outline-secondary" :disabled="!destination || destination.effective_save_path === '/'" @click="$emit('rename')"><i class="bi bi-pencil mr-1" aria-hidden="true"></i>批量命名</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary" :disabled="!canRecheck" @click="$emit('recheck')"
+                :title="canRecheck ? '清除本次未能识别的结论，下次运行任务时重新判定' : '当前结论已锁定，无需重新判定'">
+          <i class="bi bi-arrow-repeat mr-1" aria-hidden="true"></i>重新判定
+        </button>
         <button type="button" class="btn btn-sm btn-outline-danger text-danger" :disabled="!destination || destination.effective_save_path === '/'" @click="$emit('reset')"><i class="bi bi-arrow-clockwise mr-1" aria-hidden="true"></i>重置实际目录</button>
       </div>
     </div>
