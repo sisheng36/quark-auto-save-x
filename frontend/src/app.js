@@ -13097,7 +13097,8 @@ export default {
             return axios.post('/reset_folder', params)
             .then(response => {
               if (response.data.success) {
-                this.showToast(`重置成功：删除了 ${response.data.deleted_files || 0} 个文件，${response.data.deleted_records || 0} 条记录`);
+                const fallback = `重置成功：删除了 ${response.data.deleted_files || 0} 个文件，${response.data.deleted_records || 0} 条记录`;
+                this.showToast(response.data.message || fallback);
                 void this.refreshTransferDestinations();
                 // 重置成功后，主动热更新最近转存文件与任务元数据，避免等待 SSE 或轮询
                 (async () => {

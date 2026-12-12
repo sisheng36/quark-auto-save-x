@@ -69,6 +69,7 @@ from sdk.douban_service import douban_service, DoubanService
 # 导入追剧日历相关模块
 from utils.task_extractor import TaskExtractor
 from utils.transfer_classification import (
+    CONTENT_GUARDED_DESTINATION_REASONS,
     RETRYABLE_DESTINATION_REASONS,
     normalize_task_classification,
     normalize_transfer_classification,
@@ -394,6 +395,19 @@ def _task_save_path(task):
 
 def _task_path_key(task):
     return _task_name(task), _task_save_path(task)
+
+
+def _release_content_guarded_destination(rdb, name, original):
+    """重置实际目录后，丢掉「原路径还有文件/记录」这类已经失效的结论。
+
+    existing_content / existing_records 的依据是原目录里的文件和转存记录；重置把它们清空后，
+    继续保留这条固定目的地会让任务永远显示「原保存路径已有文件」，且不会再重新判定
+    （命中固定目的地时连 TMDB 都不会再查）。只清除这两类，matched 等真实分类结果保持不动。
+    """
+    pinned = rdb.get_task_destination(name, original)
+    if not pinned or pinned.get("reason") not in CONTENT_GUARDED_DESTINATION_REASONS:
+        return False
+    return bool(rdb.delete_task_destination(name, original))
 
 
 def _tmdb_request_failed(tmdb_service):
@@ -8380,12 +8394,14 @@ def reset_folder():
                     return jsonify({"success": False, "message": result.get("message") or "重置目录失败"})
 
             cal_db = CalendarDB()
+            released_destination = False
             try:
                 if scoped:
                     deleted_records = rdb.delete_records_by_task(name, save_path=original)
                     rename_records = _rename_records_in_directory(rdb, path, scoped, include_subpaths=True)
                     deleted_records += sum(rdb.delete_record(record["id"]) for record in rename_records)
                     cal_db.delete_task_state(name, save_path=original)
+                    released_destination = _release_content_guarded_destination(rdb, name, original)
                 else:
                     records = rdb.get_records_by_save_path(path, include_subpaths=True)
                     deleted_records = sum(rdb.delete_record(record["id"]) for record in records)
@@ -8393,16 +8409,22 @@ def reset_folder():
                     for name, original in {(rec["task_name"], rec.get("task_save_path")) for rec in records}:
                         if original and name not in ("rename", "undo_rename"):
                             cal_db.delete_task_state(name, save_path=original)
+                            released_destination = (_release_content_guarded_destination(rdb, name, original)
+                                                    or released_destination)
             finally:
                 cal_db.close()
         finally:
             rdb.close()
         notify_calendar_changed("reset_folder")
+        message = f"重置成功，删除了 {len(file_ids)} 个文件和 {deleted_records} 条记录"
+        if scoped and released_destination:
+            message += "；已清除旧的实际目录结论，下次运行任务时会重新判定"
         return jsonify({
             "success": True,
-            "message": f"重置成功，删除了 {len(file_ids)} 个文件和 {deleted_records} 条记录",
+            "message": message,
             "deleted_files": len(file_ids),
             "deleted_records": deleted_records,
+            "destination_released": bool(scoped and released_destination),
         })
     except Exception as exc:
         logging.warning("重置文件夹失败: %s", exc)

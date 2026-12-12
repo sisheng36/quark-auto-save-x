@@ -3976,7 +3976,12 @@ class Quark:
             print(f"检查文件记录时出错: {exc}")
             return False
 
-    def _has_owned_transfer_record(self, task, file_id=None):
+    def _has_owned_transfer_record(self, task, file_id=None, exclude_under=None):
+        """判断是否已有本任务的转存记录。
+
+        exclude_under 用于「目录该不该切换」的判断：已经落在分类目标目录里的记录不算
+        旧目录的历史，否则同一部剧一旦转过一集，后续就永远被锁在原路径、还被拆成两处。
+        """
         conditions, params = [], []
         if task:
             conditions.append("task_name = ?")
@@ -3992,7 +3997,14 @@ class Quark:
             if not task:
                 return cursor.fetchone() is not None
             belongs = _task_record_condition(task)
-            return any(belongs(actual, owner) for actual, owner in cursor)
+            settled = normalize_save_path(exclude_under) if exclude_under else ""
+            for actual, owner in cursor:
+                if not belongs(actual, owner):
+                    continue
+                if settled and actual and save_path_matches(actual, settled):
+                    continue
+                return True
+            return False
         finally:
             db.close()
 
@@ -6518,7 +6530,9 @@ def _resolve_task_destination(account, task, source, config_path, tmdb_services,
             decision["effective_save_path"] = normalize_save_path(decision["effective_save_path"])
             _check_transfer_move_paths(decision["effective_save_path"], pending_moves)
             if decision["effective_save_path"] != original:
-                if account._has_owned_transfer_record(current):
+                # 已经落在分类目标目录里的记录不算「原目录还有历史」，否则同一部剧转过一集后
+                # 就永远回不到分类目录，还会被拆到原目录和分类目录两处。
+                if account._has_owned_transfer_record(current, exclude_under=decision["effective_save_path"]):
                     reason = "existing_records"
                 elif _original_has_contents(account, original, decision.get("root")):
                     reason = "existing_content"

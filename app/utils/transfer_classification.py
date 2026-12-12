@@ -37,6 +37,9 @@ _SEARCH_KEYS = {
 RETRYABLE_DESTINATION_REASONS = frozenset({
     "unidentified", "ambiguous_tmdb", "tmdb_unavailable", "no_tmdb_key", "no_match",
 })
+# 这些结论只因为「原保存路径还留着东西」才成立：一旦这些文件与记录被清空（重置实际目录），
+# 结论就失去了依据，继续保留会让任务永远显示早已不成立的旧原因。
+CONTENT_GUARDED_DESTINATION_REASONS = frozenset({"existing_content", "existing_records"})
 _ALIAS_METHODS = {
     "movie": "get_movie_alternative_titles",
     "tv": "get_tv_show_alternative_titles",
