@@ -327,11 +327,18 @@ def _task_title(task, extracted, path_parts, root_parts):
     name = extractor.extract_show_name_from_taskname(task_name)
     name_info = extractor.extract_show_info_from_path(name) if "/" not in name else {"show_name": name, "year": ""}
 
+    # The current save path is the user's latest intent (for example, changing the
+    # year back to the first season's year). Do not let stale metadata captured when
+    # the task was created keep overriding an explicit year in the path.
+    path_year = _year(path_info["year"])
+    if path_year:
+        title = _text(path_info.get("show_name")) or _text(extracted.get("show_name"))
+        title = title or _text(task.get("show_name")) or name_info["show_name"]
+        return title, path_year
+
     title = _text(extracted.get("show_name")) or _text(task.get("show_name"))
-    if not title and path_info["year"]:
-        title = path_info["show_name"]
     title = title or name_info["show_name"] or path_info["show_name"]
-    year = _year(extracted.get("year")) or _year(task.get("year")) or _year(path_info["year"]) or _year(name_info["year"])
+    year = _year(extracted.get("year")) or _year(task.get("year")) or _year(name_info["year"])
     return title, year
 
 
